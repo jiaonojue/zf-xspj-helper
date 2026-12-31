@@ -270,7 +270,7 @@
         if (byTag('th', tr).length > 0) continue;
         const tds = byTag('td', tr);
         if (tds.length === 0) continue;
-        const text = textOf(tr);
+        const text = textOf(tr) || tds.map(textOf).join(' ');
         if (text.indexOf('未评') === -1) continue;
         out.push(tr);
       } catch (e) {
