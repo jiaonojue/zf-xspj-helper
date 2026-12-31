@@ -1,6 +1,16 @@
 # 正方教务评教助手（zf-xspj-helper）
 
-适用于**正方教务管理系统 v9（jwglxt）学生评教页面**的油猴脚本：一键给老师打五星好评并保存，全部老师评完后自动整体提交。
+> ## ⚠️ 重要提示：该学校系统已明确禁止脚本自动评教，请勿再使用本脚本
+>
+> 实测无锡学院正方教务 v9 学生评教页面会弹出：
+>
+> **「警告提示：请勿使用类似脚本注入方式自动评价!」**
+>
+> 这是针对**脚本注入本身**的检测，不是点击频率限制，放慢速度或改延时无法绕过，也不应绕过。请**在 Tampermonkey 中停用/删除本脚本**，按学校要求手动完成评价。
+>
+> 以下内容与代码仅保留为浏览器 DOM / jqGrid 适配的技术记录，不再提供自动评教功能。
+
+适用于**正方教务管理系统 v9（jwglxt）学生评教页面**的油猴脚本：一键给老师打五星好评并保存，全部老师评完后自动整体提交（**因上述风控已停用**）。
 
 > 适用页面：`/jwglxt/xspjgl/xspj_cxXspjIndex.html`（如 `http://jwcnew.wxu.edu.cn/jwglxt/xspjgl/xspj_cxXspjIndex.html?doType=details&gnmkdm=N401605&layout=default`）
 
@@ -41,7 +51,7 @@
 
 - 适配对象：正方教务 v9 学生评教页（`xspj_cxXspjIndex.html`）。
 - 如果学校页面结构有差异，可修改脚本中 `CFG` 或 `pickBestRadio` / `getCurrentTeacher` / `getCurrentCourse` 等函数。
-- 脚本使用 `@grant none`，不请求任何网络权限，不会上传任何数据。
+- 脚本使用 `@grant unsafeWindow` 访问页面原生 DOM，不请求任何网络权限，不会上传任何数据。
 
 ## 注意事项
 
