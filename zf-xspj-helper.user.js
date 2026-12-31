@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         正方教务评教助手（一键五星好评）
 // @namespace    https://github.com/jiaonojue/zf-xspj-helper
-// @version      1.0.8
+// @version      1.0.9
 // @description  正方教务系统学生评教：一键给老师打五星好评并保存，全部评完后自动整体提交。支持单个/批量、自动循环、自定义评语。
 // @author       jiaonojue
 // @match        *://*/jwglxt/xspjgl/xspj_cxXspjIndex.html*
@@ -23,7 +23,7 @@
   if (D.getElementById('zf-xspj-helper-panel')) return;
 
   /* ======================= 配置 ======================= */
-  const VER = '1.0.8';
+  const VER = '1.0.9';
   const CFG = {
     defaultComment: '老师讲课认真负责，内容充实，讲解清晰，收获很大！',
     storageKey: 'zf-xspj-helper-comment',
@@ -170,8 +170,24 @@
     return m ? m[1].trim() : '';
   }
 
+  // 直接读 type 属性与 getAttribute，绕开 norm 可能出现的异常
   function getRadios() {
-    return byTag('input').filter((el) => norm(el.type).toLowerCase() === 'radio');
+    const out = [];
+    const all = byTag('input');
+    for (let i = 0; i < all.length; i++) {
+      const el = all[i];
+      if (!isEl(el)) continue;
+      try {
+        let t = str(el.type).toLowerCase();
+        if (!t && typeof el.getAttribute === 'function') {
+          t = str(el.getAttribute('type')).toLowerCase();
+        }
+        if (t === 'radio') out.push(el);
+      } catch (e) {
+        /* ignore */
+      }
+    }
+    return out;
   }
 
   // 按 name 分组；无 name 时用 WeakMap 按所在行容器分组（不依赖 getAttribute）
@@ -346,21 +362,32 @@
     return byTag('td', tr).map(textOf);
   }
 
+  // 依据实测 jqGrid 行结构：前面是隐藏 ID 列，教学班单元格形如 "课程名-0001"，
+  // 其前一格就是课程名；教师是 2-6 个汉字的姓名单元格。
   function rowInfo(tr) {
     if (!isEl(tr)) return { teacher: '', course: '' };
     const cells = rowCells(tr);
-    const map = headerMap(tr);
-    const clean = cells.filter((t) => t && !/^(未评|已评完|已评)$/.test(t));
-    let teacher = map.teacher >= 0 ? cells[map.teacher] || '' : '';
-    let course = map.course >= 0 ? cells[map.course] || '' : '';
+    let classIdx = -1;
+    for (let i = 0; i < cells.length; i++) {
+      if (/-\d{4}[A-Z]?$/.test(cells[i])) {
+        classIdx = i;
+        break;
+      }
+    }
+    let course = classIdx > 0 ? cells[classIdx - 1] : '';
+    const skip = /^(未评|已评完|已评|放弃评价|讲课|上机|实验|讲师|助教|教授|副教授|学生评价)$/;
+    let teacher = '';
+    for (let i = 0; i < cells.length; i++) {
+      const c = cells[i];
+      if (/^[\u4e00-\u9fa5·]{2,6}$/.test(c) && !skip.test(c) && !/学院|大学|系$/.test(c)) {
+        teacher = c;
+        break;
+      }
+    }
     if (!teacher || !course) {
-      const candidates = clean.filter((t) => t.length <= 12);
-      if (!teacher && candidates.length) {
-        teacher = candidates.reduce((a, b) => (a.length <= b.length ? a : b), '');
-      }
-      if (!course) {
-        course = clean.filter((t) => t !== teacher).reduce((a, b) => (a.length >= b.length ? a : b), '');
-      }
+      const map = headerMap(tr);
+      if (!teacher && map.teacher >= 0) teacher = cells[map.teacher] || '';
+      if (!course && map.course >= 0) course = cells[map.course] || '';
     }
     return { teacher: teacher.trim(), course: course.trim() };
   }
@@ -378,8 +405,8 @@
     if (!cells.length) return false;
     const t = getCurrentTeacher();
     const c = getCurrentCourse();
-    const teacherHit = !!t && cells.some((x) => x === t || has(x, t) || (has(t, x) && x.length >= 2));
-    const courseHit = !!c && cells.some((x) => x === c || has(c, x) && c.indexOf(x) === 0 || has(x, c) && x.indexOf(c) === 0);
+    const teacherHit = !!t && cells.some((x) => x === t);
+    const courseHit = !!c && cells.some((x) => x === c || x.indexOf(c) === 0 || (c.indexOf(x) === 0 && x.length >= 4));
     if (t && c) return teacherHit && courseHit;
     return teacherHit || courseHit;
   }
@@ -470,7 +497,7 @@
       const groups = getRadioGroups();
       const rows = getPendingRows();
       const rawInputs = byTag('input');
-      const r0 = rawInputs.find((el) => norm(el.type).toLowerCase() === 'radio') || rawInputs[0];
+      const r0 = getRadios()[0] || rawInputs[0];
       const lines = [
         '评教助手 v' + VER,
         'URL: ' + W.location.href,
@@ -480,7 +507,8 @@
           ' type=' + (r0 ? str(r0.type) : '-') +
           ' getAttribute=' + (r0 ? typeof r0.getAttribute : '-') +
           ' instanceofNode=' + (r0 && typeof Node === 'function' ? (r0 instanceof Node) : '-'),
-        'radio=' + getRadios().length + ' 组=' + groups.length + ' tr=' + byTag('tr').length,
+        'input=' + rawInputs.length + ' radio=' + getRadios().length + ' 组=' + groups.length + ' tr=' + byTag('tr').length,
+        '首行匹配当前=' + (rows[0] ? rowMatchesCurrent(rows[0]) : '-'),
         '未评行=' + rows.length + ' 评语框=' + (findTextarea() ? '有' : '无'),
         '保存按钮=' + (findButton(['保存']) ? '有' : '无') + ' 提交按钮=' + (findButton(['提交']) ? '有' : '无'),
         '教师=[' + getCurrentTeacher() + ']',
