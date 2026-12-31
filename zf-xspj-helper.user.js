@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         正方教务评教助手（一键五星好评）
 // @namespace    https://github.com/jiaonojue/zf-xspj-helper
-// @version      1.0.7
+// @version      1.0.8
 // @description  正方教务系统学生评教：一键给老师打五星好评并保存，全部评完后自动整体提交。支持单个/批量、自动循环、自定义评语。
 // @author       jiaonojue
 // @match        *://*/jwglxt/xspjgl/xspj_cxXspjIndex.html*
@@ -23,7 +23,7 @@
   if (D.getElementById('zf-xspj-helper-panel')) return;
 
   /* ======================= 配置 ======================= */
-  const VER = '1.0.7';
+  const VER = '1.0.8';
   const CFG = {
     defaultComment: '老师讲课认真负责，内容充实，讲解清晰，收获很大！',
     storageKey: 'zf-xspj-helper-comment',
@@ -110,13 +110,24 @@
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+  // 沿 parentNode 逐级比较，避免跨环境对象调用 Node.contains 报错
+  function inPanel(el) {
+    if (!panelEl || !el) return false;
+    let p = el;
+    for (let i = 0; p && i < 20; i++) {
+      if (p === panelEl) return true;
+      p = p.parentNode;
+    }
+    return false;
+  }
+
   function allButtons() {
     const out = [];
     const push = (list) => {
       for (let i = 0; i < list.length; i++) {
         const el = list[i];
         if (!isEl(el)) continue;
-        if (panelEl && typeof panelEl.contains === 'function' && panelEl.contains(el)) continue;
+        if (inPanel(el)) continue;
         out.push(el);
       }
     };
@@ -235,7 +246,7 @@
 
   function findTextarea() {
     const all = byTag('textarea');
-    const page = all.filter((ta) => !(panelEl && typeof panelEl.contains === 'function' && panelEl.contains(ta)));
+    const page = all.filter((ta) => !inPanel(ta));
     for (let i = 0; i < page.length; i++) {
       if (norm(page[i].name) === 'py') return page[i];
     }
@@ -396,7 +407,7 @@
     for (let i = 0; i < leaves.length; i++) {
       const el = leaves[i];
       if (!isEl(el) || (el.children ? el.children.length : 0) > 0) continue;
-      if (panelEl && typeof panelEl.contains === 'function' && panelEl.contains(el)) continue;
+      if (inPanel(el)) continue;
       if (/^(确定|确认)$/.test(textOf(el)) && isVisible(el)) {
         el.click();
         return true;
@@ -458,9 +469,17 @@
     try {
       const groups = getRadioGroups();
       const rows = getPendingRows();
+      const rawInputs = byTag('input');
+      const r0 = rawInputs.find((el) => norm(el.type).toLowerCase() === 'radio') || rawInputs[0];
       const lines = [
         '评教助手 v' + VER,
         'URL: ' + W.location.href,
+        'unsafeWindow=' + (typeof unsafeWindow !== 'undefined' ? '有' : '无') +
+          ' D===document:' + (D === document) +
+          ' input0: tag=' + (r0 ? str(r0.tagName) : '-') +
+          ' type=' + (r0 ? str(r0.type) : '-') +
+          ' getAttribute=' + (r0 ? typeof r0.getAttribute : '-') +
+          ' instanceofNode=' + (r0 && typeof Node === 'function' ? (r0 instanceof Node) : '-'),
         'radio=' + getRadios().length + ' 组=' + groups.length + ' tr=' + byTag('tr').length,
         '未评行=' + rows.length + ' 评语框=' + (findTextarea() ? '有' : '无'),
         '保存按钮=' + (findButton(['保存']) ? '有' : '无') + ' 提交按钮=' + (findButton(['提交']) ? '有' : '无'),
