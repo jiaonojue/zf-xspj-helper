@@ -1,11 +1,11 @@
 // ==UserScript==
 // @name         正方教务评教助手（一键五星好评）
 // @namespace    https://github.com/jiaonojue/zf-xspj-helper
-// @version      1.0.6
+// @version      1.0.7
 // @description  正方教务系统学生评教：一键给老师打五星好评并保存，全部评完后自动整体提交。支持单个/批量、自动循环、自定义评语。
 // @author       jiaonojue
 // @match        *://*/jwglxt/xspjgl/xspj_cxXspjIndex.html*
-// @grant        none
+// @grant        unsafeWindow
 // @run-at       document-idle
 // @downloadURL  https://raw.githubusercontent.com/jiaonojue/zf-xspj-helper/main/zf-xspj-helper.user.js
 // @updateURL    https://raw.githubusercontent.com/jiaonojue/zf-xspj-helper/main/zf-xspj-helper.user.js
@@ -14,11 +14,16 @@
 (function () {
   'use strict';
 
-  if (window.top !== window.self) return;
-  if (document.getElementById('zf-xspj-helper-panel')) return;
+  // 关键：通过 unsafeWindow 拿到页面原生 DOM，避免油猴沙箱代理节点缺少
+  // getAttribute / innerText 为字符串等属性导致各种 is not a function 报错
+  const W = (typeof unsafeWindow !== 'undefined' && unsafeWindow) ? unsafeWindow : window;
+  const D = (W && W.document) || document;
+
+  if (W.top !== W.self) return;
+  if (D.getElementById('zf-xspj-helper-panel')) return;
 
   /* ======================= 配置 ======================= */
-  const VER = '1.0.6';
+  const VER = '1.0.7';
   const CFG = {
     defaultComment: '老师讲课认真负责，内容充实，讲解清晰，收获很大！',
     storageKey: 'zf-xspj-helper-comment',
@@ -27,24 +32,19 @@
     stepDelay: 300
   };
 
-  /* ======================= 安全 DOM 层 =======================
-   * 实测正方评教页面的 50 个 radio、25 个 tr、保存/提交按钮全部在主文档。
-   * 为避免扩展注入的 iframe / 非元素节点导致 querySelectorAll 报错，
-   * 核心查找统一使用 getElementsByTagName + 严格元素校验。
-   * ========================================================= */
+  /* ======================= 安全 DOM 层 ======================= */
   function isEl(x) {
     return !!(
       x &&
       typeof x === 'object' &&
       x.nodeType === 1 &&
-      typeof x.getElementsByTagName === 'function' &&
-      typeof x.querySelectorAll === 'function'
+      typeof x.getElementsByTagName === 'function'
     );
   }
 
   function byTag(tag, root) {
     try {
-      const r = isEl(root) ? root : document;
+      const r = isEl(root) ? root : D;
       if (!r || typeof r.getElementsByTagName !== 'function') return [];
       return Array.prototype.slice.call(r.getElementsByTagName(tag));
     } catch (e) {
@@ -52,17 +52,27 @@
     }
   }
 
-  function first(pred, list) {
-    for (let i = 0; i < list.length; i++) {
-      if (isEl(list[i]) && pred(list[i])) return list[i];
+  function str(v) {
+    try {
+      return v === null || v === undefined ? '' : String(v);
+    } catch (e) {
+      return '';
     }
-    return null;
+  }
+
+  function norm(s) {
+    const t = str(s);
+    try {
+      return t.replace(/\s+/g, ' ').trim();
+    } catch (e) {
+      return t;
+    }
   }
 
   function textOf(el) {
     if (!isEl(el)) return '';
     try {
-      return ((el.innerText || el.textContent || '') + '').replace(/\s+/g, ' ').trim();
+      return norm(el.innerText || el.textContent || '');
     } catch (e) {
       return '';
     }
@@ -70,9 +80,18 @@
 
   function bodyText() {
     try {
-      return ((document.body && (document.body.innerText || document.body.textContent)) || '') + '';
+      return str((D.body && (D.body.innerText || D.body.textContent)) || '');
     } catch (e) {
       return '';
+    }
+  }
+
+  function has(s, sub) {
+    const t = str(s);
+    try {
+      return t.indexOf(sub) !== -1;
+    } catch (e) {
+      return false;
     }
   }
 
@@ -81,7 +100,7 @@
     try {
       const rect = el.getBoundingClientRect();
       if (rect.width === 0 && rect.height === 0) return false;
-      const view = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+      const view = (el.ownerDocument && el.ownerDocument.defaultView) || W;
       const st = view.getComputedStyle(el);
       return st.display !== 'none' && st.visibility !== 'hidden';
     } catch (e) {
@@ -91,7 +110,6 @@
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-  // 所有可作为按钮的元素（排除脚本面板自身）
   function allButtons() {
     const out = [];
     const push = (list) => {
@@ -106,7 +124,7 @@
     push(byTag('a'));
     push(
       byTag('input').filter((el) => {
-        const t = (el.type || '').toLowerCase();
+        const t = norm(el.type).toLowerCase();
         return t === 'button' || t === 'submit' || t === 'reset';
       })
     );
@@ -119,9 +137,8 @@
       for (let i = 0; i < texts.length; i++) {
         const want = texts[i];
         for (let j = 0; j < list.length; j++) {
-          const el = list[j];
-          const t = textOf(el).replace(/\s+/g, '');
-          if (exact ? t === want : t.indexOf(want) !== -1 && t.length <= 10) return el;
+          const t = textOf(list[j]).replace(/\s+/g, '');
+          if (exact ? t === want : (has(t, want) && t.length <= 10)) return list[j];
         }
       }
       return null;
@@ -136,17 +153,18 @@
     return m ? m[1].trim() : '';
   }
 
-  // 课程名到分号/换行/逗号为止，避免把"上课时间/教学班组成"一起吞进去
+  // 课程名到分号/换行/逗号为止，避免把"上课时间/教学班组成"一并吞进去
   function getCurrentCourse() {
     const m = bodyText().match(/当前评价课程为[:：]\s*([^;\n；,，]+)/);
     return m ? m[1].trim() : '';
   }
 
   function getRadios() {
-    return byTag('input').filter((el) => ((el.type || el.getAttribute('type') || '') + '').toLowerCase() === 'radio');
+    return byTag('input').filter((el) => norm(el.type).toLowerCase() === 'radio');
   }
 
-  // 按 name 分组；无 name 时按所在行容器分组
+  // 按 name 分组；无 name 时用 WeakMap 按所在行容器分组（不依赖 getAttribute）
+  const rowKeys = new WeakMap();
   function getRadioGroups() {
     const all = getRadios();
     const map = new Map();
@@ -154,12 +172,15 @@
     for (let i = 0; i < all.length; i++) {
       const r = all[i];
       if (!isEl(r)) continue;
-      let key = (r.name || '').trim();
-      if (!key && typeof r.closest === 'function') {
-        const row = r.closest('tr, li, p, div');
+      let key = norm(r.name);
+      if (!key) {
+        let row = r.parentNode;
+        while (row && isEl(row) && !/^(TR|LI|P|DIV)$/.test(str(row.tagName).toUpperCase())) {
+          row = row.parentNode;
+        }
         if (!isEl(row)) continue;
-        if (!row.getAttribute('data-zxh-key')) row.setAttribute('data-zxh-key', 'g' + ++seq);
-        key = row.getAttribute('data-zxh-key');
+        if (!rowKeys.has(row)) rowKeys.set(row, 'g' + ++seq);
+        key = rowKeys.get(row);
       }
       if (!key) continue;
       if (!map.has(key)) map.set(key, []);
@@ -174,14 +195,12 @@
 
   function ownText(r) {
     let t = '';
-    if (typeof r.closest === 'function') {
-      const lab = r.closest('label');
-      if (isEl(lab)) t += textOf(lab) + ' ';
-    }
+    let p = r.parentNode;
+    if (p && isEl(p) && /^LABEL$/i.test(str(p.tagName))) t += textOf(p) + ' ';
     let n = r.nextSibling;
     let hops = 0;
     while (n && hops < 3) {
-      if (n.nodeType === 3 || n.nodeType === 1) t += ((n.textContent || '') + ' ');
+      if (n.nodeType === 3 || n.nodeType === 1) t += str(n.textContent || '') + ' ';
       n = n.nextSibling;
       hops++;
       if (t.trim()) break;
@@ -192,7 +211,7 @@
   // 五星：优先按文字识别，否则取组内第一个（正方页面顺序：五星→四星→三星→二星→一星）
   function pickBestRadio(group) {
     for (let i = 0; i < group.length; i++) {
-      if (/五星/.test(ownText(group[i]))) return group[i];
+      if (has(ownText(group[i]), '五星')) return group[i];
     }
     return group[0];
   }
@@ -201,11 +220,12 @@
     if (!isEl(r)) return false;
     try {
       if (r.checked) return true;
-      r.click();
+      if (typeof r.click === 'function') r.click();
       if (!r.checked) {
         r.checked = true;
-        const ev = new Event('change', { bubbles: true });
-        r.dispatchEvent(ev);
+        if (typeof r.dispatchEvent === 'function' && typeof W.Event === 'function') {
+          r.dispatchEvent(new W.Event('change', { bubbles: true }));
+        }
       }
       return !!r.checked;
     } catch (e) {
@@ -216,16 +236,22 @@
   function findTextarea() {
     const all = byTag('textarea');
     const page = all.filter((ta) => !(panelEl && typeof panelEl.contains === 'function' && panelEl.contains(ta)));
-    return first((ta) => ta.name === 'py', page) || first(isVisible, page) || page[0] || null;
+    for (let i = 0; i < page.length; i++) {
+      if (norm(page[i].name) === 'py') return page[i];
+    }
+    for (let i = 0; i < page.length; i++) {
+      if (isVisible(page[i])) return page[i];
+    }
+    return page[0] || null;
   }
 
   function fillComment() {
     const ta = findTextarea();
     if (!isEl(ta)) return false;
     const text = ((commentEl && commentEl.value) || '').trim();
-    if (!text || (ta.value || '').trim()) return true;
+    if (!text || str(ta.value || '').trim()) return true;
     try {
-      const view = (ta.ownerDocument && ta.ownerDocument.defaultView) || window;
+      const view = (ta.ownerDocument && ta.ownerDocument.defaultView) || W;
       const setter = Object.getOwnPropertyDescriptor(view.HTMLTextAreaElement.prototype, 'value').set;
       setter.call(ta, text);
       ta.dispatchEvent(new view.Event('input', { bubbles: true }));
@@ -237,7 +263,6 @@
     }
   }
 
-  // 填满当前表单：所有题选五星 + 评语，并校验全部选中
   function fillCurrent() {
     const groups = getRadioGroups();
     if (!groups.length) return { ok: false, msg: '未找到评分题目' };
@@ -271,7 +296,7 @@
         const tds = byTag('td', tr);
         if (tds.length === 0) continue;
         const text = textOf(tr) || tds.map(textOf).join(' ');
-        if (text.indexOf('未评') === -1) continue;
+        if (!has(text, '未评')) continue;
         out.push(tr);
       } catch (e) {
         /* ignore */
@@ -281,14 +306,19 @@
     return vis.length ? vis : out;
   }
 
-  // 读取所在表格的表头，按列名定位教师/课程/状态列（不依赖固定列顺序）
+  // 沿 parentNode 找所属 table（不依赖 closest）
+  function parentTable(tr) {
+    let p = tr && tr.parentNode;
+    while (p && isEl(p)) {
+      if (/^TABLE$/i.test(str(p.tagName))) return p;
+      p = p.parentNode;
+    }
+    return null;
+  }
+
   function headerMap(tr) {
     const map = { teacher: -1, course: -1, status: -1 };
-    let table = null;
-    if (typeof tr.closest === 'function') {
-      const t = tr.closest('table');
-      if (isEl(t)) table = t;
-    }
+    const table = parentTable(tr);
     if (!table) return map;
     const ths = byTag('th', table).map(textOf);
     for (let i = 0; i < ths.length; i++) {
@@ -312,7 +342,6 @@
     const clean = cells.filter((t) => t && !/^(未评|已评完|已评)$/.test(t));
     let teacher = map.teacher >= 0 ? cells[map.teacher] || '' : '';
     let course = map.course >= 0 ? cells[map.course] || '' : '';
-    // 无表头或表头不匹配时，按"教师名较短、课程名较长"兜底
     if (!teacher || !course) {
       const candidates = clean.filter((t) => t.length <= 12);
       if (!teacher && candidates.length) {
@@ -331,15 +360,15 @@
     return rowCells(tr).join('|');
   }
 
-  // 直接拿当前行的所有单元格与页面顶部"评价教师 / 当前评价课程"比对，彻底不依赖列顺序
+  // 直接拿当前行的所有单元格与页面顶部"评价教师 / 当前评价课程"比对，不依赖列顺序
   function rowMatchesCurrent(tr) {
     if (!isEl(tr)) return false;
-    const cells = rowCells(tr).filter(Boolean);
+    const cells = rowCells(tr).map(str).filter(Boolean);
     if (!cells.length) return false;
     const t = getCurrentTeacher();
     const c = getCurrentCourse();
-    const teacherHit = !!t && cells.some((x) => x === t || x.indexOf(t) !== -1 || t.indexOf(x) !== -1 && x.length >= 2);
-    const courseHit = !!c && cells.some((x) => x === c || c.indexOf(x) === 0 || x.indexOf(c) === 0);
+    const teacherHit = !!t && cells.some((x) => x === t || has(x, t) || (has(t, x) && x.length >= 2));
+    const courseHit = !!c && cells.some((x) => x === c || has(c, x) && c.indexOf(x) === 0 || has(x, c) && x.indexOf(c) === 0);
     if (t && c) return teacherHit && courseHit;
     return teacherHit || courseHit;
   }
@@ -363,13 +392,12 @@
         return true;
       }
     }
-    let leaves = byTag('span').concat(byTag('div'));
+    const leaves = byTag('span').concat(byTag('div'));
     for (let i = 0; i < leaves.length; i++) {
       const el = leaves[i];
-      if (!isEl(el) || el.children.length > 0) continue;
+      if (!isEl(el) || (el.children ? el.children.length : 0) > 0) continue;
       if (panelEl && typeof panelEl.contains === 'function' && panelEl.contains(el)) continue;
-      const t = textOf(el);
-      if (/^(确定|确认)$/.test(t) && isVisible(el)) {
+      if (/^(确定|确认)$/.test(textOf(el)) && isVisible(el)) {
         el.click();
         return true;
       }
@@ -382,7 +410,7 @@
     while (Date.now() < end) {
       const txt = bodyText();
       for (let i = 0; i < keywords.length; i++) {
-        if (txt.indexOf(keywords[i]) !== -1) return keywords[i];
+        if (has(txt, keywords[i])) return keywords[i];
       }
       await sleep(120);
     }
@@ -406,7 +434,7 @@
     if (!isEl(btn)) return { ok: false, msg: '找不到提交按钮' };
     btn.click();
     await sleep(1000);
-    if (bodyText().indexOf('存在未评价') !== -1) {
+    if (has(bodyText(), '存在未评价')) {
       clickDialogOK();
       await sleep(500);
       return { ok: false, msg: '还有未评的教学班，无法整体提交' };
@@ -427,27 +455,31 @@
 
   /* ======================= 诊断 ======================= */
   function collectDiag() {
-    const groups = getRadioGroups();
-    const rows = getPendingRows();
-    const lines = [
-      '评教助手 v' + VER,
-      'URL: ' + location.href,
-      'radio=' + getRadios().length + ' 组=' + groups.length + ' tr=' + byTag('tr').length,
-      '未评行=' + rows.length + ' 评语框=' + (findTextarea() ? '有' : '无'),
-      '保存按钮=' + (findButton(['保存']) ? '有' : '无') + ' 提交按钮=' + (findButton(['提交']) ? '有' : '无'),
-      '教师=[' + getCurrentTeacher() + ']',
-      '课程=[' + getCurrentCourse() + ']',
-      '按钮=[' + allButtons().map(textOf).filter(Boolean).join('|') + ']'
-    ];
-    rows.slice(0, 3).forEach((tr, i) => {
-      const info = rowInfo(tr);
-      lines.push('未评' + (i + 1) + ': ' + info.teacher + ' / ' + info.course);
-      lines.push('  单元格=[' + rowCells(tr).join(' | ') + ']');
-    });
-    if (rows[0] && rows[0].outerHTML) {
-      lines.push('首行源码: ' + String(rows[0].outerHTML).slice(0, 600));
+    try {
+      const groups = getRadioGroups();
+      const rows = getPendingRows();
+      const lines = [
+        '评教助手 v' + VER,
+        'URL: ' + W.location.href,
+        'radio=' + getRadios().length + ' 组=' + groups.length + ' tr=' + byTag('tr').length,
+        '未评行=' + rows.length + ' 评语框=' + (findTextarea() ? '有' : '无'),
+        '保存按钮=' + (findButton(['保存']) ? '有' : '无') + ' 提交按钮=' + (findButton(['提交']) ? '有' : '无'),
+        '教师=[' + getCurrentTeacher() + ']',
+        '课程=[' + getCurrentCourse() + ']',
+        '按钮=[' + allButtons().map(textOf).filter(Boolean).join('|') + ']'
+      ];
+      rows.slice(0, 3).forEach((tr, i) => {
+        const info = rowInfo(tr);
+        lines.push('未评' + (i + 1) + ': ' + info.teacher + ' / ' + info.course);
+        lines.push('  单元格=[' + rowCells(tr).join(' | ') + ']');
+      });
+      if (rows[0] && rows[0].outerHTML) {
+        lines.push('首行源码: ' + str(rows[0].outerHTML).slice(0, 600));
+      }
+      return lines.join('\n');
+    } catch (e) {
+      return '诊断异常: ' + (e && e.message ? e.message : e);
     }
-    return lines.join('\n');
   }
 
   /* ======================= 状态 ======================= */
@@ -508,7 +540,6 @@
         });
         if (!rows.length) break;
 
-        // 优先处理当前正在显示的教学班，减少一次切换
         let tr = rows[0];
         for (let i = 0; i < rows.length; i++) {
           if (rowMatchesCurrent(rows[i])) {
@@ -594,7 +625,7 @@
 
   /* ======================= 界面 ======================= */
   function buildUI() {
-    const style = document.createElement('style');
+    const style = D.createElement('style');
     style.textContent = [
       '#zf-xspj-helper-panel{position:fixed;right:16px;bottom:16px;width:252px;background:#1f2937;color:#e5e7eb;border-radius:10px;box-shadow:0 8px 24px rgba(0,0,0,.35);z-index:2147483647;font:13px/1.5 "Microsoft YaHei",-apple-system,"Segoe UI",sans-serif;overflow:hidden}',
       '#zf-xspj-helper-panel *{box-sizing:border-box}',
@@ -609,12 +640,12 @@
       '#zf-xspj-helper-panel .zxh-primary:hover{background:#1d4ed8}',
       '#zf-xspj-helper-panel .zxh-danger{background:#374151;color:#fca5a5}',
       '#zf-xspj-helper-panel .zxh-danger:hover{background:#4b5563}',
-      '#zf-xspj-helper-panel textarea.zxh-diag{width:100%;min-height:110px;border:1px solid #374151;border-radius:6px;background:#0b1220;color:#a7f3d0;padding:6px 8px;font-size:11px;margin-top:6px;outline:none;font-family:Consolas,monospace}',
+      '#zf-xspj-helper-panel textarea.zxh-diag{width:100%;min-height:110px;border:1px solid #374151;border-radius:6px;background:#0b1220;color:#a7f3d0;padding:6px 8px;font-size:11px;margin-top:6px;outline:none;font-family:Consolas,monospace;white-space:pre-wrap}',
       '#zf-xspj-helper-panel.zxh-collapsed .zxh-body{display:none}'
     ].join('\n');
-    document.head.appendChild(style);
+    D.head.appendChild(style);
 
-    panelEl = document.createElement('div');
+    panelEl = D.createElement('div');
     panelEl.id = 'zf-xspj-helper-panel';
     panelEl.innerHTML =
       '<div class="zxh-head"><span class="zxh-title">评教助手 v' + VER + '</span>' +
@@ -626,21 +657,21 @@
       '<button type="button" class="zxh-btn zxh-primary" data-act="all">自动评完所有老师并提交</button>' +
       '<button type="button" class="zxh-btn zxh-danger" data-act="stop">停止</button>' +
       '<button type="button" class="zxh-btn zxh-danger" data-act="diag">诊断</button>' +
-      '<textarea class="zxh-diag" data-role="diag" rows="7" readonly style="display:none"></textarea>' +
+      '<textarea class="zxh-diag" data-role="diag" rows="8" readonly style="display:none"></textarea>' +
       '</div>';
-    document.body.appendChild(panelEl);
+    D.body.appendChild(panelEl);
 
     statusEl = panelEl.querySelector('[data-role="status"]');
     commentEl = panelEl.querySelector('[data-role="comment"]');
 
     try {
-      commentEl.value = localStorage.getItem(CFG.storageKey) || CFG.defaultComment;
+      commentEl.value = W.localStorage.getItem(CFG.storageKey) || CFG.defaultComment;
     } catch (e) {
       commentEl.value = CFG.defaultComment;
     }
     commentEl.addEventListener('input', () => {
       try {
-        localStorage.setItem(CFG.storageKey, commentEl.value);
+        W.localStorage.setItem(CFG.storageKey, commentEl.value);
       } catch (e) {
         /* ignore */
       }
