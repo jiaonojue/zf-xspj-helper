@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         正方教务评教助手（一键五星好评）
 // @namespace    https://github.com/jiaonojue/zf-xspj-helper
-// @version      2.0.0
+// @version      2.1.0
 // @description  正方教务系统学生评教：一键给老师打五星好评并保存，全部评完后自动整体提交。支持单个/批量、自动循环、自定义评语。
 // @author       jiaonojue
 // @match        *://*/jwglxt/xspjgl/xspj_cxXspjIndex.html*
@@ -15,7 +15,7 @@
   'use strict';
 
   /* =========================================================
-   * 设计说明（最终版 v2.0.0）
+   * 设计说明（v2.1.0 风控友好版）
    * 1. 通过 unsafeWindow.document 操作页面原生 DOM，避开油猴沙箱代理节点。
    * 2. 所有查找使用 getElementsByTagName + for 循环，不依赖
    *    querySelectorAll / Node.contains / Array.prototype.some / indexOf 等
@@ -23,8 +23,9 @@
    * 3. 切换教学班依据 jqGrid 自身选中态：
    *    <tr class="... ui-state-highlight" aria-selected="true">
    *    不再把整行文本与页面顶部教师/课程做匹配。
-   * 4. 每个教学班保存后立即核对行状态是否从「未评」变为「已评完」，
-   *    失败自动重试一次；全部保存完成后才点击「提交」。
+   * 4. 拟人节奏：每个 radio、评语逐字、保存前后、教学班之间都有随机延时，
+   *    默认慢速，可在面板切换；检测到风控立即停止，且绝不自动点掉风控弹窗。
+   * 5. 每个教学班保存后核对「未评→已评完」，失败重试一次；全部保存后提交。
    * ========================================================= */
 
   const W = (typeof unsafeWindow !== 'undefined' && unsafeWindow) ? unsafeWindow : window;
@@ -32,15 +33,31 @@
   if (W.top !== W.self) return;
   if (D.getElementById('zf-xspj-helper-panel')) return;
 
-  const VER = '2.0.0';
+  const VER = '2.1.0';
   const CFG = {
     defaultComment: '老师讲课认真负责，内容充实，讲解清晰，收获很大！',
     storageKey: 'zf-xspj-helper-comment',
+    paceKey: 'zf-xspj-helper-pace',
     switchTimeout: 5000,
     dialogTimeout: 8000,
-    loadDelay: 800,
-    afterSaveDelay: 900
+    loadDelay: 1200,
+    afterSaveDelay: 1400
   };
+
+  // 风控友好节奏：慢速(默认) / 中速 / 快速
+  const PACES = {
+    slow:   { radio: [220, 480], char: [50, 110], beforeSave: [900, 1600], between: [2200, 4000] },
+    normal: { radio: [100, 240], char: [20, 50],  beforeSave: [500, 900],  between: [1200, 2200] },
+    fast:   { radio: [40, 100],  char: [8, 20],   beforeSave: [250, 450],  between: [600, 1200] }
+  };
+  let pace = PACES.slow;
+
+  // 风控关键词：出现任意一个立即停止，且不自动点掉弹窗
+  const RISK_WORDS = [
+    '风控', '操作频繁', '过于频繁', '非法操作', '非法请求', '第三方', '外挂',
+    '脚本', '插件', '禁止', '验证码', '异常操作', '安全提示', '请稍后再试',
+    '访问受限', '风险', '请勿使用'
+  ];
 
   /* ======================= 基础安全工具 ======================= */
   function str(v) {
@@ -159,6 +176,21 @@
   }
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  function rand(range) {
+    const min = range[0];
+    const max = range[1];
+    return Math.floor(min + Math.random() * (max - min + 1));
+  }
+  function paceWait(range) {
+    return sleep(rand(range));
+  }
+  function checkRisk() {
+    const txt = bodyText();
+    for (let i = 0; i < RISK_WORDS.length; i++) {
+      if (has(txt, RISK_WORDS[i])) return RISK_WORDS[i];
+    }
+    return '';
+  }
 
   let panelEl = null;
   let statusEl = null;
@@ -298,22 +330,41 @@
     return null;
   }
 
-  function fillComment() {
+  // 逐字输入评语，模拟真人打字节奏
+  async function fillComment() {
     const ta = findTextarea();
     if (!isEl(ta)) return false;
     const text = ((commentEl && commentEl.value) || '').trim();
     if (!text || str(ta.value || '').trim()) return true;
+    let setter = null;
+    let view = (ta.ownerDocument && ta.ownerDocument.defaultView) || W;
     try {
-      const view = (ta.ownerDocument && ta.ownerDocument.defaultView) || W;
-      const setter = Object.getOwnPropertyDescriptor(view.HTMLTextAreaElement.prototype, 'value').set;
-      setter.call(ta, text);
-      ta.dispatchEvent(new view.Event('input', { bubbles: true }));
-      ta.dispatchEvent(new view.Event('change', { bubbles: true }));
-      return true;
+      setter = Object.getOwnPropertyDescriptor(view.HTMLTextAreaElement.prototype, 'value').set;
     } catch (e) {
-      ta.value = text;
-      return true;
+      setter = null;
     }
+    for (let i = 1; i <= text.length; i++) {
+      if (checkRisk()) return false;
+      const prefix = text.slice(0, i);
+      try {
+        if (setter) setter.call(ta, prefix);
+        else ta.value = prefix;
+        if (typeof ta.dispatchEvent === 'function' && typeof view.Event === 'function') {
+          ta.dispatchEvent(new view.Event('input', { bubbles: true }));
+        }
+      } catch (e) {
+        ta.value = prefix;
+      }
+      await paceWait(pace.char);
+    }
+    try {
+      if (typeof ta.dispatchEvent === 'function' && typeof view.Event === 'function') {
+        ta.dispatchEvent(new view.Event('change', { bubbles: true }));
+      }
+    } catch (e) {
+      /* ignore */
+    }
+    return true;
   }
 
   function ownText(r) {
@@ -338,22 +389,28 @@
     return group[0]; // 正方页面顺序固定：五星 → 一星
   }
 
-  function fillCurrent() {
+  async function fillCurrent() {
     const groups = getRadioGroups();
     if (!groups.length) return { ok: false, msg: '未找到评分题目' };
     for (let attempt = 0; attempt < 2; attempt++) {
-      for (let i = 0; i < groups.length; i++) checkRadio(pickBestRadio(groups[i]));
+      for (let i = 0; i < groups.length; i++) {
+        if (checkRisk()) return { ok: false, msg: '检测到风控' };
+        const best = pickBestRadio(groups[i]);
+        if (isEl(best) && best.checked) continue; // 已选五星则跳过，减少无谓点击
+        checkRadio(best);
+        await paceWait(pace.radio);
+      }
       let good = 0;
       for (let i = 0; i < groups.length; i++) {
         const best = pickBestRadio(groups[i]);
         if (isEl(best) && best.checked) good++;
       }
       if (good === groups.length) {
-        fillComment();
+        await fillComment();
         return { ok: true, groups: groups.length, picked: good };
       }
     }
-    fillComment();
+    await fillComment();
     return { ok: false, msg: '仅选中部分评分题', groups: groups.length };
   }
 
@@ -495,6 +552,8 @@
 
   /* ======================= 弹窗与保存 ======================= */
   function clickDialogOK() {
+    // 绝不自动点掉风控弹窗，留给用户查看
+    if (checkRisk()) return false;
     const all = allButtons();
     for (let i = 0; i < all.length; i++) {
       const t = norm(all[i].innerText || all[i].value || all[i].textContent || '').replace(/\s+/g, '');
@@ -527,19 +586,26 @@
   async function waitForText(keywords, timeout) {
     const end = Date.now() + timeout;
     while (Date.now() < end) {
+      const risk = checkRisk();
+      if (risk) return '风控：' + risk;
       const txt = bodyText();
       for (let i = 0; i < keywords.length; i++) {
         if (has(txt, keywords[i])) return keywords[i];
       }
-      await sleep(120);
+      await sleep(150);
     }
     return null;
   }
 
   // 逐个尝试页面上所有叫"保存"的按钮，直到出现保存提示
   async function pressSave() {
+    const risk0 = checkRisk();
+    if (risk0) return '风控：' + risk0;
+    await paceWait(pace.beforeSave);
     const candidates = buttonsWithText('保存');
-    for (let i = 0; i < candidates.length; i++) {
+    for (let i = 0; i < candidates.length && i < 2; i++) {
+      const risk = checkRisk();
+      if (risk) return '风控：' + risk;
       try {
         candidates[i].click();
       } catch (e) {
@@ -547,9 +613,10 @@
       }
       const hit = await waitForText(
         ['保存成功', '保存失败', '保存出错', '请完成', '不能整体提交', '存在未评价'],
-        2500
+        3500
       );
       if (hit) {
+        if (has(hit, '风控')) return hit;
         clickDialogOK();
         await sleep(hit === '保存成功' ? CFG.afterSaveDelay : 400);
         return hit;
@@ -573,6 +640,9 @@
   }
 
   async function submitAll() {
+    const risk0 = checkRisk();
+    if (risk0) return { ok: false, msg: '风控：' + risk0 };
+    await paceWait(pace.beforeSave);
     const candidates = buttonsWithText('提交');
     if (!candidates.length) return { ok: false, msg: '找不到提交按钮' };
     let clicked = false;
@@ -587,6 +657,8 @@
     }
     if (!clicked) return { ok: false, msg: '提交按钮点击失败' };
     await sleep(1000);
+    const risk = checkRisk();
+    if (risk) return { ok: false, msg: '风控：' + risk };
     const txt = bodyText();
     if (has(txt, '存在未评价')) {
       clickDialogOK();
@@ -619,16 +691,21 @@
     running = true;
     stopFlag = false;
     try {
-      setStatus('正在填写当前老师…');
-      const f = fillCurrent();
-      if (!f.ok) {
-        setStatus('填写失败：' + f.msg);
+      const risk0 = checkRisk();
+      if (risk0) {
+        setStatus('检测到风控（' + risk0 + '），已停止，请手动处理');
         return;
       }
-      await sleep(250);
+      setStatus('正在填写当前老师（慢速拟人模式）…');
+      const f = await fillCurrent();
+      if (!f.ok) {
+        setStatus(has(f.msg, '风控') ? f.msg : '填写失败：' + f.msg);
+        return;
+      }
       setStatus('正在保存…');
       const res = await pressSave();
-      setStatus(res === '保存成功' ? '已保存当前老师' : '保存失败：' + (res || '无提示'));
+      setStatus(res === '保存成功' ? '已保存当前老师' :
+        (has(res || '', '风控') ? res : '保存失败：' + (res || '无提示')));
     } catch (e) {
       setStatus('出错：' + (e && e.message ? e.message : e));
     } finally {
@@ -648,9 +725,20 @@
     const failedKeys = new Set();
     let done = 0;
     try {
-      setStatus('自动模式启动…');
+      const risk0 = checkRisk();
+      if (risk0) {
+        setStatus('检测到风控（' + risk0 + '），已停止，请手动处理');
+        return;
+      }
+      setStatus('自动模式启动（慢速拟人模式，检测到风控会立即停止）…');
       let guard = 0;
       while (!stopFlag && guard++ < 60) {
+        const risk = checkRisk();
+        if (risk) {
+          stopFlag = true;
+          setStatus('检测到风控（' + risk + '），已停止，弹窗未关闭，请手动确认');
+          return;
+        }
         const rows = getPendingRows();
         let tr = null;
         for (let i = 0; i < rows.length; i++) {
@@ -695,28 +783,50 @@
         }
         if (stopFlag) break;
 
-        const f = fillCurrent();
+        const f = await fillCurrent();
+        if (has(f.msg, '风控')) {
+          stopFlag = true;
+          setStatus(f.msg + '，已停止，弹窗未关闭');
+          return;
+        }
         if (!f.ok) {
           failedKeys.add(key);
           setStatus('跳过（' + f.msg + '）：' + label);
           await sleep(300);
           continue;
         }
-        await sleep(250);
+        await sleep(200);
 
         let res = await saveAndConfirm(tr);
+        if (has(res.msg || '', '风控')) {
+          stopFlag = true;
+          setStatus(res.msg + '，已停止，弹窗未关闭');
+          return;
+        }
         if (!res.ok) {
           // 失败重试一次：重新点行、重填、重保存
+          const r2 = checkRisk();
+          if (r2) {
+            stopFlag = true;
+            setStatus('检测到风控（' + r2 + '），已停止');
+            return;
+          }
           clickRow(tr);
           await sleep(CFG.loadDelay);
-          const f2 = fillCurrent();
+          const f2 = await fillCurrent();
           res = f2.ok ? await saveAndConfirm(tr) : { ok: false, msg: f2.msg };
+          if (has(res.msg || '', '风控')) {
+            stopFlag = true;
+            setStatus(res.msg + '，已停止，弹窗未关闭');
+            return;
+          }
         }
         if (res.ok) {
           done++;
           doneKeys.add(key);
           setStatus('已保存：' + label + '（已完成 ' + done + '）');
-          await sleep(500);
+          // 教学班之间留足真人间隔
+          await paceWait(pace.between);
         } else {
           failedKeys.add(key);
           setStatus('保存失败：' + label + '（' + res.msg + '）');
@@ -761,7 +871,8 @@
         '未评行=' + rows.length + ' 评语框=' + (findTextarea() ? '有' : '无'),
         '保存按钮=' + buttonsWithText('保存').length + ' 提交按钮=' + buttonsWithText('提交').length,
         '当前高亮行=' + (isSelectedRow(rows[0]) ? '是' : '否'),
-        '剩余=' + str((D.body && D.body.innerText) || '').slice(0, 120).replace(/\s+/g, ' ')
+        '风控=' + (checkRisk() || '无'),
+        '剩余=' + str((D.body && D.body.innerText) || '').slice(0, 160).replace(/\s+/g, ' ')
       ];
       for (let i = 0; i < rows.length && i < 5; i++) {
         const info = rowInfo(rows[i]);
@@ -786,6 +897,7 @@
       '#zf-xspj-helper-panel .zxh-status{font-size:12px;color:#93c5fd;margin-bottom:8px;min-height:18px;word-break:break-all}',
       '#zf-xspj-helper-panel textarea.zxh-comment{width:100%;resize:vertical;min-height:46px;border:1px solid #374151;border-radius:6px;background:#111827;color:#e5e7eb;padding:6px 8px;font-size:12px;margin-bottom:8px;outline:none}',
       '#zf-xspj-helper-panel textarea.zxh-comment:focus{border-color:#3b82f6}',
+      '#zf-xspj-helper-panel select.zxh-pace{width:100%;border:1px solid #374151;border-radius:6px;background:#111827;color:#e5e7eb;padding:5px 8px;font-size:12px;margin-bottom:8px;outline:none}',
       '#zf-xspj-helper-panel .zxh-btn{display:block;width:100%;padding:7px 10px;margin-top:6px;border:none;border-radius:6px;cursor:pointer;font-size:13px;font-weight:600;text-align:center}',
       '#zf-xspj-helper-panel .zxh-primary{background:#2563eb;color:#fff}',
       '#zf-xspj-helper-panel .zxh-primary:hover{background:#1d4ed8}',
@@ -802,7 +914,12 @@
       '<div class="zxh-head"><span class="zxh-title">评教助手 v' + VER + '</span>' +
       '<button type="button" class="zxh-min" data-act="min" title="折叠/展开">—</button></div>' +
       '<div class="zxh-body">' +
-      '<div class="zxh-status" data-role="status">就绪，点击下方按钮开始</div>' +
+      '<div class="zxh-status" data-role="status">就绪（慢速拟人模式）</div>' +
+      '<select class="zxh-pace" data-role="pace" title="操作节奏，风控严格时保持慢速">' +
+      '<option value="slow">节奏：慢速（推荐，防风控）</option>' +
+      '<option value="normal">节奏：中速</option>' +
+      '<option value="fast">节奏：快速</option>' +
+      '</select>' +
       '<textarea class="zxh-comment" data-role="comment" rows="2" placeholder="评语（留空则不填写评语）"></textarea>' +
       '<button type="button" class="zxh-btn zxh-primary" data-act="one">一键好评当前老师（保存）</button>' +
       '<button type="button" class="zxh-btn zxh-primary" data-act="all">自动评完所有老师并提交</button>' +
@@ -814,6 +931,24 @@
 
     statusEl = panelEl.querySelector('[data-role="status"]');
     commentEl = panelEl.querySelector('[data-role="comment"]');
+    const paceEl = panelEl.querySelector('[data-role="pace"]');
+    try {
+      const savedPace = W.localStorage.getItem(CFG.paceKey);
+      if (savedPace && PACES[savedPace]) {
+        pace = PACES[savedPace];
+        paceEl.value = savedPace;
+      }
+    } catch (e) {
+      /* ignore */
+    }
+    paceEl.addEventListener('change', () => {
+      if (PACES[paceEl.value]) pace = PACES[paceEl.value];
+      try {
+        W.localStorage.setItem(CFG.paceKey, paceEl.value);
+      } catch (e) {
+        /* ignore */
+      }
+    });
 
     try {
       commentEl.value = W.localStorage.getItem(CFG.storageKey) || CFG.defaultComment;
