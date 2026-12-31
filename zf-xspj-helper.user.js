@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         正方教务评教助手（一键五星好评）
 // @namespace    https://github.com/jiaonojue/zf-xspj-helper
-// @version      1.0.9
+// @version      1.1.0
 // @description  正方教务系统学生评教：一键给老师打五星好评并保存，全部评完后自动整体提交。支持单个/批量、自动循环、自定义评语。
 // @author       jiaonojue
 // @match        *://*/jwglxt/xspjgl/xspj_cxXspjIndex.html*
@@ -23,7 +23,7 @@
   if (D.getElementById('zf-xspj-helper-panel')) return;
 
   /* ======================= 配置 ======================= */
-  const VER = '1.0.9';
+  const VER = '1.1.0';
   const CFG = {
     defaultComment: '老师讲课认真负责，内容充实，讲解清晰，收获很大！',
     storageKey: 'zf-xspj-helper-comment',
@@ -52,12 +52,38 @@
     }
   }
 
+  // 强制返回原始字符串，避免页面/沙箱把值包成非字符串对象
   function str(v) {
     try {
-      return v === null || v === undefined ? '' : String(v);
+      if (v === null || v === undefined) return '';
+      if (typeof v === 'string') return v;
+      return '' + v;
     } catch (e) {
       return '';
     }
+  }
+
+  // 手写字符级查找，不依赖 String.prototype.indexOf
+  function strIndexOf(hay, needle) {
+    const s = str(hay);
+    const n = str(needle);
+    if (!n) return 0;
+    if (n.length > s.length) return -1;
+    for (let i = 0; i <= s.length - n.length; i++) {
+      let ok = true;
+      for (let j = 0; j < n.length; j++) {
+        if (s[i + j] !== n[j]) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok) return i;
+    }
+    return -1;
+  }
+
+  function startsWithStr(hay, needle) {
+    return strIndexOf(hay, needle) === 0 && !!str(needle);
   }
 
   function norm(s) {
@@ -87,12 +113,7 @@
   }
 
   function has(s, sub) {
-    const t = str(s);
-    try {
-      return t.indexOf(sub) !== -1;
-    } catch (e) {
-      return false;
-    }
+    return strIndexOf(s, sub) !== -1;
   }
 
   function isVisible(el) {
@@ -405,8 +426,11 @@
     if (!cells.length) return false;
     const t = getCurrentTeacher();
     const c = getCurrentCourse();
-    const teacherHit = !!t && cells.some((x) => x === t);
-    const courseHit = !!c && cells.some((x) => x === c || x.indexOf(c) === 0 || (c.indexOf(x) === 0 && x.length >= 4));
+    const teacherHit = !!t && cells.some((x) => str(x) === t);
+    const courseHit = !!c && cells.some((x) => {
+      const s = str(x);
+      return s === c || startsWithStr(s, c) || (startsWithStr(c, s) && s.length >= 4);
+    });
     if (t && c) return teacherHit && courseHit;
     return teacherHit || courseHit;
   }
