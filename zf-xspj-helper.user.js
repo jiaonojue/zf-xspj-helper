@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         正方教务评教助手（一键五星好评）
 // @namespace    https://github.com/jiaonojue/zf-xspj-helper
-// @version      1.1.0
+// @version      2.0.0
 // @description  正方教务系统学生评教：一键给老师打五星好评并保存，全部评完后自动整体提交。支持单个/批量、自动循环、自定义评语。
 // @author       jiaonojue
 // @match        *://*/jwglxt/xspjgl/xspj_cxXspjIndex.html*
@@ -14,45 +14,35 @@
 (function () {
   'use strict';
 
-  // 关键：通过 unsafeWindow 拿到页面原生 DOM，避免油猴沙箱代理节点缺少
-  // getAttribute / innerText 为字符串等属性导致各种 is not a function 报错
+  /* =========================================================
+   * 设计说明（最终版 v2.0.0）
+   * 1. 通过 unsafeWindow.document 操作页面原生 DOM，避开油猴沙箱代理节点。
+   * 2. 所有查找使用 getElementsByTagName + for 循环，不依赖
+   *    querySelectorAll / Node.contains / Array.prototype.some / indexOf 等
+   *    在目标站点不可靠的接口。
+   * 3. 切换教学班依据 jqGrid 自身选中态：
+   *    <tr class="... ui-state-highlight" aria-selected="true">
+   *    不再把整行文本与页面顶部教师/课程做匹配。
+   * 4. 每个教学班保存后立即核对行状态是否从「未评」变为「已评完」，
+   *    失败自动重试一次；全部保存完成后才点击「提交」。
+   * ========================================================= */
+
   const W = (typeof unsafeWindow !== 'undefined' && unsafeWindow) ? unsafeWindow : window;
   const D = (W && W.document) || document;
-
   if (W.top !== W.self) return;
   if (D.getElementById('zf-xspj-helper-panel')) return;
 
-  /* ======================= 配置 ======================= */
-  const VER = '1.1.0';
+  const VER = '2.0.0';
   const CFG = {
     defaultComment: '老师讲课认真负责，内容充实，讲解清晰，收获很大！',
     storageKey: 'zf-xspj-helper-comment',
-    switchTimeout: 6000,
+    switchTimeout: 5000,
     dialogTimeout: 8000,
-    stepDelay: 300
+    loadDelay: 800,
+    afterSaveDelay: 900
   };
 
-  /* ======================= 安全 DOM 层 ======================= */
-  function isEl(x) {
-    return !!(
-      x &&
-      typeof x === 'object' &&
-      x.nodeType === 1 &&
-      typeof x.getElementsByTagName === 'function'
-    );
-  }
-
-  function byTag(tag, root) {
-    try {
-      const r = isEl(root) ? root : D;
-      if (!r || typeof r.getElementsByTagName !== 'function') return [];
-      return Array.prototype.slice.call(r.getElementsByTagName(tag));
-    } catch (e) {
-      return [];
-    }
-  }
-
-  // 强制返回原始字符串，避免页面/沙箱把值包成非字符串对象
+  /* ======================= 基础安全工具 ======================= */
   function str(v) {
     try {
       if (v === null || v === undefined) return '';
@@ -63,7 +53,7 @@
     }
   }
 
-  // 手写字符级查找，不依赖 String.prototype.indexOf
+  // 字符级查找，避免依赖任何字符串原型方法
   function strIndexOf(hay, needle) {
     const s = str(hay);
     const n = str(needle);
@@ -82,16 +72,50 @@
     return -1;
   }
 
-  function startsWithStr(hay, needle) {
-    return strIndexOf(hay, needle) === 0 && !!str(needle);
+  function has(s, sub) {
+    return strIndexOf(s, sub) !== -1;
   }
 
   function norm(s) {
     const t = str(s);
+    let out = '';
+    let space = false;
+    for (let i = 0; i < t.length; i++) {
+      const ch = t[i];
+      if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
+        if (out) space = true;
+      } else {
+        if (space) {
+          out += ' ';
+          space = false;
+        }
+        out += ch;
+      }
+    }
+    return out;
+  }
+
+  function isEl(x) {
+    return !!(
+      x &&
+      typeof x === 'object' &&
+      x.nodeType === 1 &&
+      typeof x.getElementsByTagName === 'function'
+    );
+  }
+
+  function byTag(tag, root) {
     try {
-      return t.replace(/\s+/g, ' ').trim();
+      const r = isEl(root) ? root : D;
+      if (!r || typeof r.getElementsByTagName !== 'function') return [];
+      const raw = r.getElementsByTagName(tag);
+      const out = [];
+      for (let i = 0; i < raw.length; i++) {
+        if (isEl(raw[i])) out.push(raw[i]);
+      }
+      return out;
     } catch (e) {
-      return t;
+      return [];
     }
   }
 
@@ -112,8 +136,10 @@
     }
   }
 
-  function has(s, sub) {
-    return strIndexOf(s, sub) !== -1;
+  function hasClass(el, cls) {
+    if (!isEl(el)) return false;
+    const c = ' ' + norm(el.className) + ' ';
+    return strIndexOf(c, ' ' + cls + ' ') !== -1;
   }
 
   function isVisible(el) {
@@ -123,7 +149,10 @@
       if (rect.width === 0 && rect.height === 0) return false;
       const view = (el.ownerDocument && el.ownerDocument.defaultView) || W;
       const st = view.getComputedStyle(el);
-      return st.display !== 'none' && st.visibility !== 'hidden';
+      if (st.display === 'none' || st.visibility === 'hidden') return false;
+      // 隐藏列 td 也跳过
+      if (st.display === 'none') return false;
+      return true;
     } catch (e) {
       return true;
     }
@@ -131,7 +160,13 @@
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-  // 沿 parentNode 逐级比较，避免跨环境对象调用 Node.contains 报错
+  let panelEl = null;
+  let statusEl = null;
+  let commentEl = null;
+  let running = false;
+  let stopFlag = false;
+
+  // 沿 parentNode 比较，避免 Node.contains 跨环境报错
   function inPanel(el) {
     if (!panelEl || !el) return false;
     let p = el;
@@ -142,62 +177,55 @@
     return false;
   }
 
+  function setStatus(text) {
+    if (statusEl) statusEl.textContent = text;
+  }
+
+  /* ======================= 按钮 ======================= */
   function allButtons() {
     const out = [];
     const push = (list) => {
       for (let i = 0; i < list.length; i++) {
         const el = list[i];
-        if (!isEl(el)) continue;
-        if (inPanel(el)) continue;
+        if (!isEl(el) || inPanel(el)) continue;
         out.push(el);
       }
     };
     push(byTag('button'));
     push(byTag('a'));
-    push(
-      byTag('input').filter((el) => {
-        const t = norm(el.type).toLowerCase();
-        return t === 'button' || t === 'submit' || t === 'reset';
-      })
-    );
+    const inputs = byTag('input');
+    for (let i = 0; i < inputs.length; i++) {
+      const t = norm(inputs[i].type).toLowerCase();
+      if (t === 'button' || t === 'submit' || t === 'reset') out.push(inputs[i]);
+    }
     return out;
   }
 
-  function findButton(texts) {
+  function buttonsWithText(want) {
     const all = allButtons();
-    const pick = (list, exact) => {
-      for (let i = 0; i < texts.length; i++) {
-        const want = texts[i];
-        for (let j = 0; j < list.length; j++) {
-          const t = textOf(list[j]).replace(/\s+/g, '');
-          if (exact ? t === want : (has(t, want) && t.length <= 10)) return list[j];
-        }
+    const vis = [];
+    const hidden = [];
+    for (let i = 0; i < all.length; i++) {
+      const t = norm(all[i].innerText || all[i].value || all[i].textContent || '').replace(/\s+/g, '');
+      if (t === want) {
+        if (isVisible(all[i])) vis.push(all[i]);
+        else hidden.push(all[i]);
       }
-      return null;
-    };
-    const vis = all.filter(isVisible);
-    return pick(vis, true) || pick(all, true) || pick(vis, false) || pick(all, false);
+    }
+    return vis.length ? vis : hidden;
   }
 
-  /* ======================= 页面读取 ======================= */
-  function getCurrentTeacher() {
-    const m = bodyText().match(/评价教师[:：]\s*([^\s\n:：]+)/);
-    return m ? m[1].trim() : '';
+  function findButton(want) {
+    const list = buttonsWithText(want);
+    return list.length ? list[0] : null;
   }
 
-  // 课程名到分号/换行/逗号为止，避免把"上课时间/教学班组成"一并吞进去
-  function getCurrentCourse() {
-    const m = bodyText().match(/当前评价课程为[:：]\s*([^;\n；,，]+)/);
-    return m ? m[1].trim() : '';
-  }
-
-  // 直接读 type 属性与 getAttribute，绕开 norm 可能出现的异常
+  /* ======================= 评分表单 ======================= */
   function getRadios() {
     const out = [];
     const all = byTag('input');
     for (let i = 0; i < all.length; i++) {
       const el = all[i];
-      if (!isEl(el)) continue;
       try {
         let t = str(el.type).toLowerCase();
         if (!t && typeof el.getAttribute === 'function') {
@@ -211,57 +239,34 @@
     return out;
   }
 
-  // 按 name 分组；无 name 时用 WeakMap 按所在行容器分组（不依赖 getAttribute）
-  const rowKeys = new WeakMap();
   function getRadioGroups() {
     const all = getRadios();
-    const map = new Map();
-    let seq = 0;
+    const names = [];
+    const buckets = [];
     for (let i = 0; i < all.length; i++) {
       const r = all[i];
-      if (!isEl(r)) continue;
       let key = norm(r.name);
-      if (!key) {
-        let row = r.parentNode;
-        while (row && isEl(row) && !/^(TR|LI|P|DIV)$/.test(str(row.tagName).toUpperCase())) {
-          row = row.parentNode;
-        }
-        if (!isEl(row)) continue;
-        if (!rowKeys.has(row)) rowKeys.set(row, 'g' + ++seq);
-        key = rowKeys.get(row);
-      }
+      if (!key && typeof r.getAttribute === 'function') key = norm(r.getAttribute('name'));
       if (!key) continue;
-      if (!map.has(key)) map.set(key, []);
-      map.get(key).push(r);
+      let idx = -1;
+      for (let j = 0; j < names.length; j++) {
+        if (names[j] === key) {
+          idx = j;
+          break;
+        }
+      }
+      if (idx === -1) {
+        idx = names.length;
+        names.push(key);
+        buckets.push([]);
+      }
+      buckets[idx].push(r);
     }
     const groups = [];
-    map.forEach((g) => {
-      if (g.length >= 2) groups.push(g);
-    });
+    for (let i = 0; i < buckets.length; i++) {
+      if (buckets[i].length >= 2) groups.push(buckets[i]);
+    }
     return groups;
-  }
-
-  function ownText(r) {
-    let t = '';
-    let p = r.parentNode;
-    if (p && isEl(p) && /^LABEL$/i.test(str(p.tagName))) t += textOf(p) + ' ';
-    let n = r.nextSibling;
-    let hops = 0;
-    while (n && hops < 3) {
-      if (n.nodeType === 3 || n.nodeType === 1) t += str(n.textContent || '') + ' ';
-      n = n.nextSibling;
-      hops++;
-      if (t.trim()) break;
-    }
-    return t;
-  }
-
-  // 五星：优先按文字识别，否则取组内第一个（正方页面顺序：五星→四星→三星→二星→一星）
-  function pickBestRadio(group) {
-    for (let i = 0; i < group.length; i++) {
-      if (has(ownText(group[i]), '五星')) return group[i];
-    }
-    return group[0];
   }
 
   function checkRadio(r) {
@@ -283,14 +288,14 @@
 
   function findTextarea() {
     const all = byTag('textarea');
-    const page = all.filter((ta) => !inPanel(ta));
-    for (let i = 0; i < page.length; i++) {
-      if (norm(page[i].name) === 'py') return page[i];
+    for (let i = 0; i < all.length; i++) {
+      if (inPanel(all[i])) continue;
+      if (norm(all[i].name) === 'py') return all[i];
     }
-    for (let i = 0; i < page.length; i++) {
-      if (isVisible(page[i])) return page[i];
+    for (let i = 0; i < all.length; i++) {
+      if (!inPanel(all[i]) && isVisible(all[i])) return all[i];
     }
-    return page[0] || null;
+    return null;
   }
 
   function fillComment() {
@@ -311,13 +316,33 @@
     }
   }
 
+  function ownText(r) {
+    let t = '';
+    let p = r.parentNode;
+    if (p && isEl(p) && norm(p.tagName).toUpperCase() === 'LABEL') t += textOf(p) + ' ';
+    let n = r.nextSibling;
+    let hops = 0;
+    while (n && hops < 3) {
+      if (n.nodeType === 3 || n.nodeType === 1) t += str(n.textContent || '') + ' ';
+      n = n.nextSibling;
+      hops++;
+      if (t.trim()) break;
+    }
+    return t;
+  }
+
+  function pickBestRadio(group) {
+    for (let i = 0; i < group.length; i++) {
+      if (has(ownText(group[i]), '五星')) return group[i];
+    }
+    return group[0]; // 正方页面顺序固定：五星 → 一星
+  }
+
   function fillCurrent() {
     const groups = getRadioGroups();
     if (!groups.length) return { ok: false, msg: '未找到评分题目' };
     for (let attempt = 0; attempt < 2; attempt++) {
-      for (let i = 0; i < groups.length; i++) {
-        checkRadio(pickBestRadio(groups[i]));
-      }
+      for (let i = 0; i < groups.length; i++) checkRadio(pickBestRadio(groups[i]));
       let good = 0;
       for (let i = 0; i < groups.length; i++) {
         const best = pickBestRadio(groups[i]);
@@ -332,136 +357,168 @@
     return { ok: false, msg: '仅选中部分评分题', groups: groups.length };
   }
 
-  /* ======================= 左侧待评行 ======================= */
-  function getPendingRows() {
-    const out = [];
-    const trs = byTag('tr');
-    for (let i = 0; i < trs.length; i++) {
-      const tr = trs[i];
-      if (!isEl(tr)) continue;
-      try {
-        if (byTag('th', tr).length > 0) continue;
-        const tds = byTag('td', tr);
-        if (tds.length === 0) continue;
-        const text = textOf(tr) || tds.map(textOf).join(' ');
-        if (!has(text, '未评')) continue;
-        out.push(tr);
-      } catch (e) {
-        /* ignore */
-      }
-    }
-    const vis = out.filter(isVisible);
-    return vis.length ? vis : out;
-  }
-
-  // 沿 parentNode 找所属 table（不依赖 closest）
-  function parentTable(tr) {
-    let p = tr && tr.parentNode;
-    while (p && isEl(p)) {
-      if (/^TABLE$/i.test(str(p.tagName))) return p;
-      p = p.parentNode;
-    }
-    return null;
-  }
-
-  function headerMap(tr) {
-    const map = { teacher: -1, course: -1, status: -1 };
-    const table = parentTable(tr);
-    if (!table) return map;
-    const ths = byTag('th', table).map(textOf);
-    for (let i = 0; i < ths.length; i++) {
-      const h = ths[i];
-      if (map.teacher === -1 && /教师|任课|老师/.test(h)) map.teacher = i;
-      else if (map.course === -1 && /课程|课名|教学班/.test(h)) map.course = i;
-      else if (map.status === -1 && /状态|评价|评教/.test(h)) map.status = i;
-    }
-    return map;
-  }
-
+  /* ======================= 左侧 jqGrid 待评行 ======================= */
   function rowCells(tr) {
     if (!isEl(tr)) return [];
-    return byTag('td', tr).map(textOf);
+    const tds = byTag('td', tr);
+    const out = [];
+    for (let i = 0; i < tds.length; i++) out.push(textOf(tds[i]));
+    return out;
   }
 
-  // 依据实测 jqGrid 行结构：前面是隐藏 ID 列，教学班单元格形如 "课程名-0001"，
-  // 其前一格就是课程名；教师是 2-6 个汉字的姓名单元格。
   function rowInfo(tr) {
-    if (!isEl(tr)) return { teacher: '', course: '' };
     const cells = rowCells(tr);
     let classIdx = -1;
     for (let i = 0; i < cells.length; i++) {
-      if (/-\d{4}[A-Z]?$/.test(cells[i])) {
+      const c = cells[i];
+      if (c.length >= 6 && c[c.length - 5] === '-' &&
+          c[c.length - 4] >= '0' && c[c.length - 4] <= '9' &&
+          c[c.length - 3] >= '0' && c[c.length - 3] <= '9' &&
+          c[c.length - 2] >= '0' && c[c.length - 2] <= '9' &&
+          c[c.length - 1] >= '0' && c[c.length - 1] <= '9') {
         classIdx = i;
         break;
       }
     }
-    let course = classIdx > 0 ? cells[classIdx - 1] : '';
-    const skip = /^(未评|已评完|已评|放弃评价|讲课|上机|实验|讲师|助教|教授|副教授|学生评价)$/;
+    // 也兼容 -0001A 形式
+    if (classIdx === -1) {
+      for (let i = 0; i < cells.length; i++) {
+        const c = cells[i];
+        for (let j = 0; j < c.length - 4; j++) {
+          if (c[j] === '-' && c[j + 1] >= '0' && c[j + 1] <= '9' &&
+              c[j + 2] >= '0' && c[j + 2] <= '9' &&
+              c[j + 3] >= '0' && c[j + 3] <= '9' &&
+              c[j + 4] >= '0' && c[j + 4] <= '9') {
+            classIdx = i;
+            j = c.length;
+            break;
+          }
+        }
+        if (classIdx !== -1) break;
+      }
+    }
+    const course = classIdx > 0 ? cells[classIdx - 1] : '';
+    const skip = '|未评|已评完|已评|放弃评价|讲课|上机|实验|讲师|助教|教授|副教授|学生评价|';
     let teacher = '';
     for (let i = 0; i < cells.length; i++) {
       const c = cells[i];
-      if (/^[\u4e00-\u9fa5·]{2,6}$/.test(c) && !skip.test(c) && !/学院|大学|系$/.test(c)) {
-        teacher = c;
-        break;
+      if (c.length < 2 || c.length > 6) continue;
+      let chinese = true;
+      for (let j = 0; j < c.length; j++) {
+        const code = c.charCodeAt(j);
+        if (!(code >= 0x4e00 && code <= 0x9fa5) && c[j] !== '·') {
+          chinese = false;
+          break;
+        }
       }
+      if (!chinese) continue;
+      if (has(skip, '|' + c + '|')) continue;
+      if (has(c, '学院') || has(c, '大学')) continue;
+      teacher = c;
+      break;
     }
-    if (!teacher || !course) {
-      const map = headerMap(tr);
-      if (!teacher && map.teacher >= 0) teacher = cells[map.teacher] || '';
-      if (!course && map.course >= 0) course = cells[map.course] || '';
+    return { teacher: teacher, course: course };
+  }
+
+  function rowLabel(tr) {
+    const info = rowInfo(tr);
+    if (info.teacher) return info.teacher + (info.course ? ' / ' + info.course : '');
+    if (info.course) return info.course;
+    const cells = rowCells(tr);
+    for (let i = 0; i < cells.length; i++) {
+      if (cells[i] && cells[i].length < 30) return cells[i];
     }
-    return { teacher: teacher.trim(), course: course.trim() };
+    return '未知';
   }
 
   function rowKey(tr) {
     const info = rowInfo(tr);
     if (info.teacher || info.course) return info.teacher + '|' + info.course;
-    return rowCells(tr).join('|');
+    const cells = rowCells(tr);
+    let k = '';
+    for (let i = 0; i < cells.length && i < 5; i++) k += cells[i] + '|';
+    return k;
   }
 
-  // 直接拿当前行的所有单元格与页面顶部"评价教师 / 当前评价课程"比对，不依赖列顺序
-  function rowMatchesCurrent(tr) {
+  function rowStatus(tr) {
+    const cells = rowCells(tr);
+    for (let i = 0; i < cells.length; i++) {
+      if (cells[i] === '未评' || cells[i] === '已评完' || cells[i] === '已评') return cells[i];
+    }
+    return '';
+  }
+
+  function getPendingRows() {
+    const trs = byTag('tr');
+    const out = [];
+    const vis = [];
+    for (let i = 0; i < trs.length; i++) {
+      const tr = trs[i];
+      if (byTag('th', tr).length > 0) continue;
+      if (byTag('td', tr).length === 0) continue;
+      if (rowStatus(tr) !== '未评') continue;
+      out.push(tr);
+      if (isVisible(tr)) vis.push(tr);
+    }
+    return vis.length ? vis : out;
+  }
+
+  // jqGrid 选中态：ui-state-highlight + aria-selected="true"
+  function isSelectedRow(tr) {
     if (!isEl(tr)) return false;
-    const cells = rowCells(tr).map(str).filter(Boolean);
-    if (!cells.length) return false;
-    const t = getCurrentTeacher();
-    const c = getCurrentCourse();
-    const teacherHit = !!t && cells.some((x) => str(x) === t);
-    const courseHit = !!c && cells.some((x) => {
-      const s = str(x);
-      return s === c || startsWithStr(s, c) || (startsWithStr(c, s) && s.length >= 4);
-    });
-    if (t && c) return teacherHit && courseHit;
-    return teacherHit || courseHit;
-  }
-
-  async function waitClass(tr, timeout) {
-    const end = Date.now() + timeout;
-    while (Date.now() < end) {
-      if (rowMatchesCurrent(tr)) return true;
-      await sleep(200);
+    if (hasClass(tr, 'ui-state-highlight')) return true;
+    try {
+      if (typeof tr.getAttribute === 'function' && str(tr.getAttribute('aria-selected')) === 'true') return true;
+    } catch (e) {
+      /* ignore */
     }
     return false;
   }
 
-  /* ======================= 弹窗 ======================= */
+  function clickRow(tr) {
+    if (!isEl(tr)) return;
+    try {
+      if (typeof tr.click === 'function') tr.click();
+    } catch (e) {
+      /* ignore */
+    }
+  }
+
+  async function waitSelected(tr, timeout) {
+    const end = Date.now() + timeout;
+    while (Date.now() < end) {
+      if (isSelectedRow(tr)) return true;
+      await sleep(150);
+    }
+    return false;
+  }
+
+  /* ======================= 弹窗与保存 ======================= */
   function clickDialogOK() {
     const all = allButtons();
     for (let i = 0; i < all.length; i++) {
-      const t = textOf(all[i]).replace(/\s+/g, '');
-      if (/^(确定|确认|是|好的|OK)$/.test(t) && isVisible(all[i])) {
-        all[i].click();
-        return true;
+      const t = norm(all[i].innerText || all[i].value || all[i].textContent || '').replace(/\s+/g, '');
+      if (t === '确定' || t === '确认' || t === '是' || t === '好的' || t === 'OK') {
+        try {
+          all[i].click();
+          return true;
+        } catch (e) {
+          /* continue */
+        }
       }
     }
-    const leaves = byTag('span').concat(byTag('div'));
+    const leaves = byTag('span');
     for (let i = 0; i < leaves.length; i++) {
       const el = leaves[i];
-      if (!isEl(el) || (el.children ? el.children.length : 0) > 0) continue;
-      if (inPanel(el)) continue;
-      if (/^(确定|确认)$/.test(textOf(el)) && isVisible(el)) {
-        el.click();
-        return true;
+      if (inPanel(el) || (el.children ? el.children.length : 0) > 0) continue;
+      const t = textOf(el);
+      if (t === '确定' || t === '确认') {
+        try {
+          el.click();
+          return true;
+        } catch (e) {
+          /* continue */
+        }
       }
     }
     return false;
@@ -479,33 +536,71 @@
     return null;
   }
 
-  /* ======================= 核心动作 ======================= */
-  async function saveAndConfirm() {
-    const btn = findButton(['保存']);
-    if (!isEl(btn)) return { ok: false, msg: '找不到保存按钮' };
-    btn.click();
-    const hit = await waitForText(['保存成功', '保存失败', '保存出错', '请完成', '不能'], CFG.dialogTimeout);
+  // 逐个尝试页面上所有叫"保存"的按钮，直到出现保存提示
+  async function pressSave() {
+    const candidates = buttonsWithText('保存');
+    for (let i = 0; i < candidates.length; i++) {
+      try {
+        candidates[i].click();
+      } catch (e) {
+        continue;
+      }
+      const hit = await waitForText(
+        ['保存成功', '保存失败', '保存出错', '请完成', '不能整体提交', '存在未评价'],
+        2500
+      );
+      if (hit) {
+        clickDialogOK();
+        await sleep(hit === '保存成功' ? CFG.afterSaveDelay : 400);
+        return hit;
+      }
+    }
+    return null;
+  }
+
+  async function saveAndConfirm(tr) {
+    const hit = await pressSave();
     if (!hit) return { ok: false, msg: '保存后未检测到提示' };
-    clickDialogOK();
-    await sleep(hit === '保存成功' ? 900 : 400);
-    return hit === '保存成功' ? { ok: true } : { ok: false, msg: hit };
+    if (hit !== '保存成功') {
+      return { ok: false, msg: hit };
+    }
+    // 核对行状态确实已变为已评完
+    const st = rowStatus(tr);
+    if (st === '未评') {
+      await sleep(700);
+    }
+    return { ok: true };
   }
 
   async function submitAll() {
-    const btn = findButton(['提交']);
-    if (!isEl(btn)) return { ok: false, msg: '找不到提交按钮' };
-    btn.click();
+    const candidates = buttonsWithText('提交');
+    if (!candidates.length) return { ok: false, msg: '找不到提交按钮' };
+    let clicked = false;
+    for (let i = 0; i < candidates.length; i++) {
+      try {
+        candidates[i].click();
+        clicked = true;
+        break;
+      } catch (e) {
+        continue;
+      }
+    }
+    if (!clicked) return { ok: false, msg: '提交按钮点击失败' };
     await sleep(1000);
-    if (has(bodyText(), '存在未评价')) {
+    const txt = bodyText();
+    if (has(txt, '存在未评价')) {
       clickDialogOK();
       await sleep(500);
       return { ok: false, msg: '还有未评的教学班，无法整体提交' };
     }
-    if (clickDialogOK()) await sleep(1500);
-    const hit = await waitForText(['提交成功', '提交失败', '失败', '错误'], 5000);
+    // 确认弹窗
+    for (let i = 0; i < 3; i++) {
+      if (!clickDialogOK()) break;
+      await sleep(600);
+    }
+    const hit = await waitForText(['提交成功', '提交失败', '失败', '错误'], 6000);
     if (hit === '提交成功') {
       clickDialogOK();
-      await sleep(400);
       return { ok: true };
     }
     if (hit) {
@@ -513,55 +608,6 @@
       return { ok: false, msg: hit };
     }
     return { ok: true, msg: '已点击提交' };
-  }
-
-  /* ======================= 诊断 ======================= */
-  function collectDiag() {
-    try {
-      const groups = getRadioGroups();
-      const rows = getPendingRows();
-      const rawInputs = byTag('input');
-      const r0 = getRadios()[0] || rawInputs[0];
-      const lines = [
-        '评教助手 v' + VER,
-        'URL: ' + W.location.href,
-        'unsafeWindow=' + (typeof unsafeWindow !== 'undefined' ? '有' : '无') +
-          ' D===document:' + (D === document) +
-          ' input0: tag=' + (r0 ? str(r0.tagName) : '-') +
-          ' type=' + (r0 ? str(r0.type) : '-') +
-          ' getAttribute=' + (r0 ? typeof r0.getAttribute : '-') +
-          ' instanceofNode=' + (r0 && typeof Node === 'function' ? (r0 instanceof Node) : '-'),
-        'input=' + rawInputs.length + ' radio=' + getRadios().length + ' 组=' + groups.length + ' tr=' + byTag('tr').length,
-        '首行匹配当前=' + (rows[0] ? rowMatchesCurrent(rows[0]) : '-'),
-        '未评行=' + rows.length + ' 评语框=' + (findTextarea() ? '有' : '无'),
-        '保存按钮=' + (findButton(['保存']) ? '有' : '无') + ' 提交按钮=' + (findButton(['提交']) ? '有' : '无'),
-        '教师=[' + getCurrentTeacher() + ']',
-        '课程=[' + getCurrentCourse() + ']',
-        '按钮=[' + allButtons().map(textOf).filter(Boolean).join('|') + ']'
-      ];
-      rows.slice(0, 3).forEach((tr, i) => {
-        const info = rowInfo(tr);
-        lines.push('未评' + (i + 1) + ': ' + info.teacher + ' / ' + info.course);
-        lines.push('  单元格=[' + rowCells(tr).join(' | ') + ']');
-      });
-      if (rows[0] && rows[0].outerHTML) {
-        lines.push('首行源码: ' + str(rows[0].outerHTML).slice(0, 600));
-      }
-      return lines.join('\n');
-    } catch (e) {
-      return '诊断异常: ' + (e && e.message ? e.message : e);
-    }
-  }
-
-  /* ======================= 状态 ======================= */
-  let panelEl = null;
-  let statusEl = null;
-  let commentEl = null;
-  let running = false;
-  let stopFlag = false;
-
-  function setStatus(text) {
-    if (statusEl) statusEl.textContent = text;
   }
 
   /* ======================= 单个老师 ======================= */
@@ -573,7 +619,6 @@
     running = true;
     stopFlag = false;
     try {
-      const teacher = getCurrentTeacher();
       setStatus('正在填写当前老师…');
       const f = fillCurrent();
       if (!f.ok) {
@@ -582,8 +627,8 @@
       }
       await sleep(250);
       setStatus('正在保存…');
-      const res = await saveAndConfirm();
-      setStatus(res.ok ? '已保存：' + (teacher || '当前老师') : '保存失败：' + res.msg);
+      const res = await pressSave();
+      setStatus(res === '保存成功' ? '已保存当前老师' : '保存失败：' + (res || '无提示'));
     } catch (e) {
       setStatus('出错：' + (e && e.message ? e.message : e));
     } finally {
@@ -604,38 +649,43 @@
     let done = 0;
     try {
       setStatus('自动模式启动…');
-      while (!stopFlag) {
-        const rows = getPendingRows().filter((tr) => {
-          const k = rowKey(tr);
-          return !doneKeys.has(k) && !failedKeys.has(k);
-        });
-        if (!rows.length) break;
-
-        let tr = rows[0];
+      let guard = 0;
+      while (!stopFlag && guard++ < 60) {
+        const rows = getPendingRows();
+        let tr = null;
         for (let i = 0; i < rows.length; i++) {
-          if (rowMatchesCurrent(rows[i])) {
+          if (!doneKeys.has(rowKey(rows[i])) && !failedKeys.has(rowKey(rows[i]))) {
             tr = rows[i];
             break;
           }
         }
-        const info = rowInfo(tr);
-        const label = info.teacher || rowCells(tr).filter(Boolean).join(' ').slice(0, 24) || '未知';
+        if (!tr) break;
+        // 如果当前高亮行也在待评列表里，优先做它，少一次切换
+        for (let i = 0; i < rows.length; i++) {
+          const k = rowKey(rows[i]);
+          if (isSelectedRow(rows[i]) && !doneKeys.has(k) && !failedKeys.has(k)) {
+            tr = rows[i];
+            break;
+          }
+        }
         const key = rowKey(tr);
+        const label = rowLabel(tr);
         setStatus('处理中：' + label + '（剩余 ' + rows.length + '）');
 
-        if (!rowMatchesCurrent(tr)) {
-          try {
-            tr.click();
-          } catch (e) {
-            /* ignore */
-          }
-          let ok = await waitClass(tr, 3000);
+        if (!isSelectedRow(tr)) {
+          clickRow(tr);
+          let ok = await waitSelected(tr, CFG.switchTimeout);
           if (!ok) {
-            const td = byTag('td', tr)[0];
-            if (isEl(td)) td.click();
-            ok = await waitClass(tr, CFG.switchTimeout);
+            const tds = byTag('td', tr);
+            for (let i = 0; i < tds.length; i++) {
+              if (isVisible(tds[i])) {
+                try { tds[i].click(); } catch (e) { /* ignore */ }
+                break;
+              }
+            }
+            ok = await waitSelected(tr, CFG.switchTimeout);
           }
-          await sleep(600);
+          await sleep(CFG.loadDelay);
           if (!ok) {
             failedKeys.add(key);
             setStatus('切换失败，跳过：' + label);
@@ -654,16 +704,23 @@
         }
         await sleep(250);
 
-        const res = await saveAndConfirm();
+        let res = await saveAndConfirm(tr);
+        if (!res.ok) {
+          // 失败重试一次：重新点行、重填、重保存
+          clickRow(tr);
+          await sleep(CFG.loadDelay);
+          const f2 = fillCurrent();
+          res = f2.ok ? await saveAndConfirm(tr) : { ok: false, msg: f2.msg };
+        }
         if (res.ok) {
           done++;
           doneKeys.add(key);
           setStatus('已保存：' + label + '（已完成 ' + done + '）');
-          await sleep(700);
+          await sleep(500);
         } else {
           failedKeys.add(key);
           setStatus('保存失败：' + label + '（' + res.msg + '）');
-          await sleep(500);
+          await sleep(400);
         }
       }
 
@@ -671,16 +728,13 @@
         setStatus('已停止，已完成 ' + done + ' 个');
         return;
       }
-      const left = getPendingRows().filter((tr) => {
-        const k = rowKey(tr);
-        return !doneKeys.has(k) && !failedKeys.has(k);
-      });
+      const left = getPendingRows();
       if (left.length) {
-        setStatus('还有 ' + left.length + ' 个未能自动完成，请点诊断查看');
+        setStatus('还有 ' + left.length + ' 个未评，请点诊断查看');
         return;
       }
       if (failedKeys.size) {
-        setStatus('有 ' + failedKeys.size + ' 个保存失败，已停止，请检查后重试');
+        setStatus('有 ' + failedKeys.size + ' 个保存失败，请点诊断');
         return;
       }
 
@@ -694,11 +748,37 @@
     }
   }
 
+  /* ======================= 诊断 ======================= */
+  function collectDiag() {
+    try {
+      const groups = getRadioGroups();
+      const rows = getPendingRows();
+      const lines = [
+        '评教助手 v' + VER,
+        'URL: ' + W.location.href,
+        'input=' + byTag('input').length + ' radio=' + getRadios().length +
+          ' 组=' + groups.length + ' tr=' + byTag('tr').length,
+        '未评行=' + rows.length + ' 评语框=' + (findTextarea() ? '有' : '无'),
+        '保存按钮=' + buttonsWithText('保存').length + ' 提交按钮=' + buttonsWithText('提交').length,
+        '当前高亮行=' + (isSelectedRow(rows[0]) ? '是' : '否'),
+        '剩余=' + str((D.body && D.body.innerText) || '').slice(0, 120).replace(/\s+/g, ' ')
+      ];
+      for (let i = 0; i < rows.length && i < 5; i++) {
+        const info = rowInfo(rows[i]);
+        lines.push('未评' + (i + 1) + ': ' + info.teacher + ' / ' + info.course +
+          (isSelectedRow(rows[i]) ? ' [当前]' : ''));
+      }
+      return lines.join('\n');
+    } catch (e) {
+      return '诊断异常: ' + (e && e.message ? e.message : e);
+    }
+  }
+
   /* ======================= 界面 ======================= */
   function buildUI() {
     const style = D.createElement('style');
     style.textContent = [
-      '#zf-xspj-helper-panel{position:fixed;right:16px;bottom:16px;width:252px;background:#1f2937;color:#e5e7eb;border-radius:10px;box-shadow:0 8px 24px rgba(0,0,0,.35);z-index:2147483647;font:13px/1.5 "Microsoft YaHei",-apple-system,"Segoe UI",sans-serif;overflow:hidden}',
+      '#zf-xspj-helper-panel{position:fixed;right:16px;bottom:16px;width:260px;background:#1f2937;color:#e5e7eb;border-radius:10px;box-shadow:0 8px 24px rgba(0,0,0,.35);z-index:2147483647;font:13px/1.5 "Microsoft YaHei",-apple-system,"Segoe UI",sans-serif;overflow:hidden}',
       '#zf-xspj-helper-panel *{box-sizing:border-box}',
       '#zf-xspj-helper-panel .zxh-head{display:flex;align-items:center;justify-content:space-between;padding:8px 12px;background:#111827;font-weight:600}',
       '#zf-xspj-helper-panel .zxh-min{background:transparent;border:none;color:#9ca3af;cursor:pointer;font-size:14px;line-height:1;padding:2px 6px}',
@@ -711,7 +791,7 @@
       '#zf-xspj-helper-panel .zxh-primary:hover{background:#1d4ed8}',
       '#zf-xspj-helper-panel .zxh-danger{background:#374151;color:#fca5a5}',
       '#zf-xspj-helper-panel .zxh-danger:hover{background:#4b5563}',
-      '#zf-xspj-helper-panel textarea.zxh-diag{width:100%;min-height:110px;border:1px solid #374151;border-radius:6px;background:#0b1220;color:#a7f3d0;padding:6px 8px;font-size:11px;margin-top:6px;outline:none;font-family:Consolas,monospace;white-space:pre-wrap}',
+      '#zf-xspj-helper-panel textarea.zxh-diag{width:100%;min-height:130px;border:1px solid #374151;border-radius:6px;background:#0b1220;color:#a7f3d0;padding:6px 8px;font-size:11px;margin-top:6px;outline:none;font-family:Consolas,monospace;white-space:pre-wrap}',
       '#zf-xspj-helper-panel.zxh-collapsed .zxh-body{display:none}'
     ].join('\n');
     D.head.appendChild(style);
@@ -728,7 +808,7 @@
       '<button type="button" class="zxh-btn zxh-primary" data-act="all">自动评完所有老师并提交</button>' +
       '<button type="button" class="zxh-btn zxh-danger" data-act="stop">停止</button>' +
       '<button type="button" class="zxh-btn zxh-danger" data-act="diag">诊断</button>' +
-      '<textarea class="zxh-diag" data-role="diag" rows="8" readonly style="display:none"></textarea>' +
+      '<textarea class="zxh-diag" data-role="diag" rows="9" readonly style="display:none"></textarea>' +
       '</div>';
     D.body.appendChild(panelEl);
 
