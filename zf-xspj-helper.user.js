@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         正方教务评教助手（一键五星好评）
 // @namespace    https://github.com/jiaonojue/zf-xspj-helper
-// @version      1.0.5
+// @version      1.0.6
 // @description  正方教务系统学生评教：一键给老师打五星好评并保存，全部评完后自动整体提交。支持单个/批量、自动循环、自定义评语。
 // @author       jiaonojue
 // @match        *://*/jwglxt/xspjgl/xspj_cxXspjIndex.html*
@@ -18,7 +18,7 @@
   if (document.getElementById('zf-xspj-helper-panel')) return;
 
   /* ======================= 配置 ======================= */
-  const VER = '1.0.5';
+  const VER = '1.0.6';
   const CFG = {
     defaultComment: '老师讲课认真负责，内容充实，讲解清晰，收获很大！',
     storageKey: 'zf-xspj-helper-comment',
@@ -281,45 +281,73 @@
     return vis.length ? vis : out;
   }
 
+  // 读取所在表格的表头，按列名定位教师/课程/状态列（不依赖固定列顺序）
+  function headerMap(tr) {
+    const map = { teacher: -1, course: -1, status: -1 };
+    let table = null;
+    if (typeof tr.closest === 'function') {
+      const t = tr.closest('table');
+      if (isEl(t)) table = t;
+    }
+    if (!table) return map;
+    const ths = byTag('th', table).map(textOf);
+    for (let i = 0; i < ths.length; i++) {
+      const h = ths[i];
+      if (map.teacher === -1 && /教师|任课|老师/.test(h)) map.teacher = i;
+      else if (map.course === -1 && /课程|课名|教学班/.test(h)) map.course = i;
+      else if (map.status === -1 && /状态|评价|评教/.test(h)) map.status = i;
+    }
+    return map;
+  }
+
+  function rowCells(tr) {
+    if (!isEl(tr)) return [];
+    return byTag('td', tr).map(textOf);
+  }
+
   function rowInfo(tr) {
     if (!isEl(tr)) return { teacher: '', course: '' };
-    const tds = byTag('td', tr)
-      .map(textOf)
-      .filter((t) => t);
-    let idx = -1;
-    for (let i = 0; i < tds.length; i++) {
-      if (/未评/.test(tds[i])) {
-        idx = i;
-        break;
+    const cells = rowCells(tr);
+    const map = headerMap(tr);
+    const clean = cells.filter((t) => t && !/^(未评|已评完|已评)$/.test(t));
+    let teacher = map.teacher >= 0 ? cells[map.teacher] || '' : '';
+    let course = map.course >= 0 ? cells[map.course] || '' : '';
+    // 无表头或表头不匹配时，按"教师名较短、课程名较长"兜底
+    if (!teacher || !course) {
+      const candidates = clean.filter((t) => t.length <= 12);
+      if (!teacher && candidates.length) {
+        teacher = candidates.reduce((a, b) => (a.length <= b.length ? a : b), '');
+      }
+      if (!course) {
+        course = clean.filter((t) => t !== teacher).reduce((a, b) => (a.length >= b.length ? a : b), '');
       }
     }
-    return {
-      teacher: idx >= 0 ? tds[idx + 1] || '' : '',
-      course: idx >= 0 ? tds[idx + 2] || '' : ''
-    };
+    return { teacher: teacher.trim(), course: course.trim() };
   }
 
   function rowKey(tr) {
     const info = rowInfo(tr);
-    return (info.teacher || '') + '|' + (info.course || '');
+    if (info.teacher || info.course) return info.teacher + '|' + info.course;
+    return rowCells(tr).join('|');
   }
 
-  function isCurrentClass(info) {
-    const c = getCurrentCourse();
+  // 直接拿当前行的所有单元格与页面顶部"评价教师 / 当前评价课程"比对，彻底不依赖列顺序
+  function rowMatchesCurrent(tr) {
+    if (!isEl(tr)) return false;
+    const cells = rowCells(tr).filter(Boolean);
+    if (!cells.length) return false;
     const t = getCurrentTeacher();
-    if (info.course && c && info.teacher && t) {
-      return c === info.course && t === info.teacher;
-    }
-    if (info.course && c) {
-      return c === info.course || c.indexOf(info.course) === 0 || info.course.indexOf(c) === 0;
-    }
-    return !!t && t === info.teacher;
+    const c = getCurrentCourse();
+    const teacherHit = !!t && cells.some((x) => x === t || x.indexOf(t) !== -1 || t.indexOf(x) !== -1 && x.length >= 2);
+    const courseHit = !!c && cells.some((x) => x === c || c.indexOf(x) === 0 || x.indexOf(c) === 0);
+    if (t && c) return teacherHit && courseHit;
+    return teacherHit || courseHit;
   }
 
-  async function waitClass(info, timeout) {
+  async function waitClass(tr, timeout) {
     const end = Date.now() + timeout;
     while (Date.now() < end) {
-      if (isCurrentClass(info)) return true;
+      if (rowMatchesCurrent(tr)) return true;
       await sleep(200);
     }
     return false;
@@ -414,7 +442,11 @@
     rows.slice(0, 3).forEach((tr, i) => {
       const info = rowInfo(tr);
       lines.push('未评' + (i + 1) + ': ' + info.teacher + ' / ' + info.course);
+      lines.push('  单元格=[' + rowCells(tr).join(' | ') + ']');
     });
+    if (rows[0] && rows[0].outerHTML) {
+      lines.push('首行源码: ' + String(rows[0].outerHTML).slice(0, 600));
+    }
     return lines.join('\n');
   }
 
@@ -479,31 +511,32 @@
         // 优先处理当前正在显示的教学班，减少一次切换
         let tr = rows[0];
         for (let i = 0; i < rows.length; i++) {
-          if (isCurrentClass(rowInfo(rows[i]))) {
+          if (rowMatchesCurrent(rows[i])) {
             tr = rows[i];
             break;
           }
         }
         const info = rowInfo(tr);
+        const label = info.teacher || rowCells(tr).filter(Boolean).join(' ').slice(0, 24) || '未知';
         const key = rowKey(tr);
-        setStatus('处理中：' + (info.teacher || '未知') + '（剩余 ' + rows.length + '）');
+        setStatus('处理中：' + label + '（剩余 ' + rows.length + '）');
 
-        if (!isCurrentClass(info)) {
+        if (!rowMatchesCurrent(tr)) {
           try {
             tr.click();
           } catch (e) {
             /* ignore */
           }
-          let ok = await waitClass(info, 3000);
+          let ok = await waitClass(tr, 3000);
           if (!ok) {
             const td = byTag('td', tr)[0];
             if (isEl(td)) td.click();
-            ok = await waitClass(info, CFG.switchTimeout);
+            ok = await waitClass(tr, CFG.switchTimeout);
           }
           await sleep(600);
           if (!ok) {
             failedKeys.add(key);
-            setStatus('切换失败，跳过：' + info.teacher);
+            setStatus('切换失败，跳过：' + label);
             await sleep(300);
             continue;
           }
@@ -513,7 +546,7 @@
         const f = fillCurrent();
         if (!f.ok) {
           failedKeys.add(key);
-          setStatus('跳过（' + f.msg + '）：' + info.teacher);
+          setStatus('跳过（' + f.msg + '）：' + label);
           await sleep(300);
           continue;
         }
@@ -523,11 +556,11 @@
         if (res.ok) {
           done++;
           doneKeys.add(key);
-          setStatus('已保存：' + info.teacher + '（已完成 ' + done + '）');
+          setStatus('已保存：' + label + '（已完成 ' + done + '）');
           await sleep(700);
         } else {
           failedKeys.add(key);
-          setStatus('保存失败：' + info.teacher + '（' + res.msg + '）');
+          setStatus('保存失败：' + label + '（' + res.msg + '）');
           await sleep(500);
         }
       }
