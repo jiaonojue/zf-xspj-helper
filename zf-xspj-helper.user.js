@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         正方教务评教助手（一键五星好评）
 // @namespace    https://github.com/jiaonojue/zf-xspj-helper
-// @version      1.0.2
+// @version      1.0.3
 // @description  正方教务系统学生评教：一键给老师打五星好评并保存，全部评完后自动整体提交。支持单个/批量、自动循环、自定义评语。
 // @author       jiaonojue
 // @match        *://*/jwglxt/xspjgl/xspj_cxXspjIndex.html*
@@ -19,7 +19,7 @@
   if (window.top !== window.self) return;
 
   /* ======================= 配置 ======================= */
-  const VER = '1.0.2';
+  const VER = '1.0.3';
   const CFG = {
     defaultComment: '老师讲课认真负责，内容充实，讲解清晰，收获很大！',
     storageKey: 'zf-xspj-helper-comment',
@@ -73,7 +73,8 @@
     const out = [];
     for (const doc of allDocs()) {
       try {
-        out.push.apply(out, Array.from(doc.querySelectorAll(sel)));
+        const list = doc.querySelectorAll(sel);
+        for (let i = 0; i < list.length; i++) out.push(list[i]);
       } catch (e) {
         /* ignore */
       }
@@ -102,15 +103,21 @@
     return m ? m[1].trim() : '';
   }
 
-  // 所有评分题（radio 按 name 分组，每组即一道题）
+  // 所有评分题（radio 按 name 分组，每组即一道题；没有 name 时按所在行容器分组）
   function getRadioGroups() {
-    const all = allQuery('input[type="radio"]').filter((r) => r.name && !r.disabled);
-    const visible = all.filter(isVisible);
-    const src = visible.length ? visible : all; // 页面把原生 radio 隐藏时退回全部
+    const all = allQuery('input[type="radio"]');
     const map = new Map();
-    for (const r of src) {
-      if (!map.has(r.name)) map.set(r.name, []);
-      map.get(r.name).push(r);
+    let seq = 0;
+    for (const r of all) {
+      let key = r.name || '';
+      if (!key) {
+        const row = r.closest('tr, li, p, div');
+        if (!row) continue;
+        if (!row.dataset.zxhKey) row.dataset.zxhKey = 'g' + ++seq;
+        key = row.dataset.zxhKey;
+      }
+      if (!map.has(key)) map.set(key, []);
+      map.get(key).push(r);
     }
     return Array.from(map.values()).filter((g) => g.length >= 2);
   }
@@ -189,12 +196,13 @@
 
   // 左侧待评行（含"未评"状态的行）
   function getPendingRows() {
-    return allQuery('tr').filter((tr) => {
-      if (!isVisible(tr)) return false;
+    const all = allQuery('tr').filter((tr) => {
       if (tr.querySelector('th')) return false;
-      if (!(tr.innerText || '').includes('未评')) return false;
+      if (!(tr.innerText || tr.textContent || '').includes('未评')) return false;
       return tr.querySelectorAll('td').length > 0;
     });
+    const vis = all.filter(isVisible);
+    return vis.length ? vis : all;
   }
 
   function rowInfo(tr) {
@@ -233,14 +241,18 @@
 
   /* ======================= 按钮 / 弹窗 ======================= */
   function findButton(texts) {
-    const list = allQuery(BTN_SEL).filter((el) => isVisible(el) && !(panelEl && panelEl.contains(el)));
-    for (const want of texts) {
-      for (const el of list) {
-        const t = (el.innerText || el.value || el.textContent || '').replace(/\s+/g, '');
-        if (t === want) return el;
+    const all = allQuery(BTN_SEL).filter((el) => !(panelEl && panelEl.contains(el)));
+    const pick = (list) => {
+      for (const want of texts) {
+        for (const el of list) {
+          const t = (el.innerText || el.value || el.textContent || '').replace(/\s+/g, '');
+          if (t === want) return el;
+        }
       }
-    }
-    return null;
+      return null;
+    };
+    const vis = all.filter(isVisible);
+    return pick(vis) || pick(all);
   }
 
   // 点击弹窗里的"确定/确认/是/好的"（主文档 + iframe）
@@ -321,8 +333,46 @@
       }
       lines.push(info);
     });
+    try {
+      lines.push(
+        'allDocs=' + allDocs().length +
+          ' allQuery: radio=' + allQuery('input[type="radio"]').length +
+          ' tr=' + allQuery('tr').length +
+          ' button=' + allQuery('button').length
+      );
+    } catch (e) {
+      lines.push('allQuery 异常: ' + e.message);
+    }
+    try {
+      const r0 = document.querySelector('input[type="radio"]');
+      if (r0) {
+        lines.push('radio0: name=[' + r0.name + '] disabled=' + r0.disabled + ' checked=' + r0.checked + ' vis=' + isVisible(r0));
+      } else {
+        lines.push('radio0: 无');
+      }
+    } catch (e) {
+      lines.push('radio0 异常: ' + e.message);
+    }
+    try {
+      const trs = allQuery('tr');
+      lines.push(
+        'tr: raw=' + trs.length + ' vis=' + trs.filter(isVisible).length +
+          ' 含未评=' + trs.filter((t) => (t.innerText || '').includes('未评')).length +
+          ' 有td=' + trs.filter((t) => t.querySelectorAll('td').length > 0).length
+      );
+      const t0 = trs.find((t) => (t.innerText || '').includes('未评'));
+      if (t0) lines.push('tr0=[' + (t0.innerText || '').replace(/\s+/g, ' ').slice(0, 100) + ']');
+    } catch (e) {
+      lines.push('tr 异常: ' + e.message);
+    }
+    try {
+      const btns = allQuery('button');
+      lines.push('button=[' + btns.map((b) => (b.innerText || '').trim()).join('|') + '] vis=' + btns.filter(isVisible).length);
+    } catch (e) {
+      lines.push('button 异常: ' + e.message);
+    }
     lines.push('radio组=' + getRadioGroups().length + ' 未评行=' + getPendingRows().length);
-    lines.push('教师=[' + getCurrentTeacher() + '] 课程=[' + getCurrentCourse() + ']');
+    lines.push('教师=[' + getCurrentTeacher() + ']');
     lines.push('保存按钮=' + (findButton(['保存']) ? '有' : '无') + ' 提交按钮=' + (findButton(['提交']) ? '有' : '无'));
     return lines.join('\n');
   }
