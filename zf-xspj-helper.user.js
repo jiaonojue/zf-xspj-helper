@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         正方教务评教助手（一键五星好评）
 // @namespace    https://github.com/jiaonojue/zf-xspj-helper
-// @version      1.0.0
+// @version      1.0.1
 // @description  正方教务系统学生评教：一键给老师打五星好评并保存，全部评完后自动整体提交。支持单个/批量、自动循环、自定义评语。
 // @author       jiaonojue
 // @match        *://*/jwglxt/xspjgl/xspj_cxXspjIndex.html*
@@ -15,6 +15,8 @@
   'use strict';
 
   if (document.getElementById('zf-xspj-helper-panel')) return;
+  // 只在顶层页面运行：iframe 里的评教表单/列表由顶层脚本统一遍历处理，避免出现两个面板
+  if (window.top !== window.self) return;
 
   /* ======================= 配置 ======================= */
   const CFG = {
@@ -34,43 +36,78 @@
     if (!el || !el.getClientRects) return false;
     const rect = el.getBoundingClientRect();
     if (rect.width === 0 && rect.height === 0) return false;
-    const st = window.getComputedStyle(el);
+    const view = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+    const st = view.getComputedStyle(el);
     return st.display !== 'none' && st.visibility !== 'hidden';
   }
 
   const BTN_SEL = 'button, a, input[type="button"], input[type="submit"], [role="button"], .btn, .l-btn';
 
-  // 主文档 + 同源 iframe（正方弹窗有时在 iframe 里）
-  function allDocs() {
-    const docs = [document];
-    for (const f of $$('iframe')) {
+  // 主文档 + 同源 iframe（正方评教表单/弹窗可能在 iframe 里）
+  function collectDocs(doc, out) {
+    out.push(doc);
+    let frames = [];
+    try {
+      frames = doc.querySelectorAll('iframe, frame');
+    } catch (e) {
+      return;
+    }
+    for (const f of frames) {
       try {
-        if (f.contentDocument && f.contentDocument.body) docs.push(f.contentDocument);
+        const d = f.contentDocument;
+        if (d && d.body) collectDocs(d, out);
       } catch (e) {
         /* 跨域 iframe 忽略 */
       }
     }
-    return docs;
+  }
+
+  function allDocs() {
+    const out = [];
+    collectDocs(document, out);
+    return out;
+  }
+
+  function allQuery(sel) {
+    const out = [];
+    for (const doc of allDocs()) {
+      try {
+        out.push.apply(out, Array.from(doc.querySelectorAll(sel)));
+      } catch (e) {
+        /* ignore */
+      }
+    }
+    return out;
+  }
+
+  function allText() {
+    let txt = '';
+    for (const doc of allDocs()) {
+      txt += '\n' + ((doc.body && doc.body.innerText) || '');
+    }
+    return txt;
   }
 
   /* ======================= 页面读取 ======================= */
   // 当前评价教师（页面右上角"评价教师：XXX"）
   function getCurrentTeacher() {
-    const m = (document.body.innerText || '').match(/评价教师[:：]\s*([^\s\n]+)/);
+    const m = allText().match(/评价教师[:：]\s*([^\s\n]+)/);
     return m ? m[1].trim() : '';
   }
 
   // 当前评价课程（页面顶部"当前评价课程为：XXX,上课时间..."）
   function getCurrentCourse() {
-    const m = (document.body.innerText || '').match(/当前评价课程为[:：]\s*([^\n,，]+)/);
+    const m = allText().match(/当前评价课程为[:：]\s*([^\n,，]+)/);
     return m ? m[1].trim() : '';
   }
 
   // 所有评分题（radio 按 name 分组，每组即一道题）
   function getRadioGroups() {
+    const all = allQuery('input[type="radio"]').filter((r) => r.name && !r.disabled);
+    const visible = all.filter(isVisible);
+    const src = visible.length ? visible : all; // 页面把原生 radio 隐藏时退回全部
     const map = new Map();
-    for (const r of $$('input[type="radio"]')) {
-      if (!r.name || r.disabled || !isVisible(r)) continue;
+    for (const r of src) {
       if (!map.has(r.name)) map.set(r.name, []);
       map.get(r.name).push(r);
     }
@@ -115,15 +152,26 @@
   }
 
   // 填写评语（已有内容不覆盖）
+  function findTextarea() {
+    for (const doc of allDocs()) {
+      const ta = doc.querySelector('textarea[name="py"]');
+      if (ta) return ta;
+      const any = Array.from(doc.querySelectorAll('textarea')).find(isVisible);
+      if (any) return any;
+    }
+    return null;
+  }
+
   function fillComment() {
-    const ta = $('textarea[name="py"]') || $$('textarea').find(isVisible);
+    const ta = findTextarea();
     if (!ta) return;
     const text = ((commentEl && commentEl.value) || '').trim();
     if (!text || ta.value.trim()) return;
-    const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value').set;
+    const view = (ta.ownerDocument && ta.ownerDocument.defaultView) || window;
+    const setter = Object.getOwnPropertyDescriptor(view.HTMLTextAreaElement.prototype, 'value').set;
     setter.call(ta, text);
-    ta.dispatchEvent(new Event('input', { bubbles: true }));
-    ta.dispatchEvent(new Event('change', { bubbles: true }));
+    ta.dispatchEvent(new view.Event('input', { bubbles: true }));
+    ta.dispatchEvent(new view.Event('change', { bubbles: true }));
   }
 
   // 填满当前表单：所有题选五星 + 评语
@@ -140,7 +188,7 @@
 
   // 左侧待评行（含"未评"状态的行）
   function getPendingRows() {
-    return $$('tr').filter((tr) => {
+    return allQuery('tr').filter((tr) => {
       if (!isVisible(tr)) return false;
       if (tr.querySelector('th')) return false;
       if (!(tr.innerText || '').includes('未评')) return false;
@@ -184,7 +232,7 @@
 
   /* ======================= 按钮 / 弹窗 ======================= */
   function findButton(texts) {
-    const list = $$(BTN_SEL).filter((el) => isVisible(el) && !(panelEl && panelEl.contains(el)));
+    const list = allQuery(BTN_SEL).filter((el) => isVisible(el) && !(panelEl && panelEl.contains(el)));
     for (const want of texts) {
       for (const el of list) {
         const t = (el.innerText || el.value || el.textContent || '').replace(/\s+/g, '');
