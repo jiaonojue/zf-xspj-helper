@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         正方教务评教助手（一键五星好评）
 // @namespace    https://github.com/jiaonojue/zf-xspj-helper
-// @version      1.0.3
+// @version      1.0.4
 // @description  正方教务系统学生评教：一键给老师打五星好评并保存，全部评完后自动整体提交。支持单个/批量、自动循环、自定义评语。
 // @author       jiaonojue
 // @match        *://*/jwglxt/xspjgl/xspj_cxXspjIndex.html*
@@ -19,7 +19,7 @@
   if (window.top !== window.self) return;
 
   /* ======================= 配置 ======================= */
-  const VER = '1.0.3';
+  const VER = '1.0.4';
   const CFG = {
     defaultComment: '老师讲课认真负责，内容充实，讲解清晰，收获很大！',
     storageKey: 'zf-xspj-helper-comment',
@@ -74,7 +74,10 @@
     for (const doc of allDocs()) {
       try {
         const list = doc.querySelectorAll(sel);
-        for (let i = 0; i < list.length; i++) out.push(list[i]);
+        for (let i = 0; i < list.length; i++) {
+          const el = list[i];
+          if (el && el.nodeType === 1) out.push(el);
+        }
       } catch (e) {
         /* ignore */
       }
@@ -109,6 +112,7 @@
     const map = new Map();
     let seq = 0;
     for (const r of all) {
+      if (!r || typeof r.closest !== 'function') continue;
       let key = r.name || '';
       if (!key) {
         const row = r.closest('tr, li, p, div');
@@ -196,13 +200,30 @@
 
   // 左侧待评行（含"未评"状态的行）
   function getPendingRows() {
-    const all = allQuery('tr').filter((tr) => {
-      if (tr.querySelector('th')) return false;
-      if (!(tr.innerText || tr.textContent || '').includes('未评')) return false;
-      return tr.querySelectorAll('td').length > 0;
-    });
-    const vis = all.filter(isVisible);
-    return vis.length ? vis : all;
+    const out = [];
+    for (const doc of allDocs()) {
+      let trs;
+      try {
+        trs = doc.querySelectorAll('tr');
+      } catch (e) {
+        continue;
+      }
+      for (let i = 0; i < trs.length; i++) {
+        const tr = trs[i];
+        if (!tr || typeof tr.querySelector !== 'function') continue;
+        try {
+          if (tr.querySelector('th')) continue;
+          const text = tr.innerText || tr.textContent || '';
+          if (text.indexOf('未评') === -1) continue;
+          if (tr.querySelectorAll('td').length === 0) continue;
+          out.push(tr);
+        } catch (e) {
+          /* ignore */
+        }
+      }
+    }
+    const vis = out.filter(isVisible);
+    return vis.length ? vis : out;
   }
 
   function rowInfo(tr) {
