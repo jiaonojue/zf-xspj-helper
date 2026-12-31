@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         正方教务评教助手（一键五星好评）
 // @namespace    https://github.com/jiaonojue/zf-xspj-helper
-// @version      1.0.1
+// @version      1.0.2
 // @description  正方教务系统学生评教：一键给老师打五星好评并保存，全部评完后自动整体提交。支持单个/批量、自动循环、自定义评语。
 // @author       jiaonojue
 // @match        *://*/jwglxt/xspjgl/xspj_cxXspjIndex.html*
@@ -19,6 +19,7 @@
   if (window.top !== window.self) return;
 
   /* ======================= 配置 ======================= */
+  const VER = '1.0.2';
   const CFG = {
     defaultComment: '老师讲课认真负责，内容充实，讲解清晰，收获很大！',
     storageKey: 'zf-xspj-helper-comment',
@@ -284,6 +285,48 @@
     return null;
   }
 
+  /* ======================= 诊断 ======================= */
+  function collectDiag() {
+    const lines = [];
+    lines.push('评教助手 v' + VER);
+    lines.push('URL: ' + location.href);
+    lines.push(
+      '顶层: radio=' + document.querySelectorAll('input[type="radio"]').length +
+        ' tr=' + document.querySelectorAll('tr').length +
+        ' button=' + document.querySelectorAll('button').length
+    );
+    let frames = [];
+    try {
+      frames = Array.from(document.querySelectorAll('iframe, frame'));
+    } catch (e) {
+      /* ignore */
+    }
+    lines.push('iframe数: ' + frames.length);
+    frames.forEach((f, i) => {
+      let info = 'iframe[' + i + '] id=' + (f.id || '-') + ' src=' + (f.src || f.getAttribute('src') || '-');
+      try {
+        const d = f.contentDocument;
+        if (d && d.body) {
+          const trs = Array.from(d.querySelectorAll('tr'));
+          info +=
+            ' | 可访问 radio=' + d.querySelectorAll('input[type="radio"]').length +
+            ' tr=' + trs.length +
+            ' 未评tr=' + trs.filter((t) => (t.innerText || '').includes('未评')).length +
+            ' btn=[' + Array.from(d.querySelectorAll('button')).map((b) => (b.innerText || '').trim()).join(',') + ']';
+        } else {
+          info += ' | contentDocument=null';
+        }
+      } catch (e) {
+        info += ' | 异常:' + e.name;
+      }
+      lines.push(info);
+    });
+    lines.push('radio组=' + getRadioGroups().length + ' 未评行=' + getPendingRows().length);
+    lines.push('教师=[' + getCurrentTeacher() + '] 课程=[' + getCurrentCourse() + ']');
+    lines.push('保存按钮=' + (findButton(['保存']) ? '有' : '无') + ' 提交按钮=' + (findButton(['提交']) ? '有' : '无'));
+    return lines.join('\n');
+  }
+
   /* ======================= 核心动作 ======================= */
   // 点击"保存"并处理"保存成功"弹窗
   async function saveAndConfirm() {
@@ -491,6 +534,7 @@
       '#zf-xspj-helper-panel .zxh-primary:hover{background:#1d4ed8}',
       '#zf-xspj-helper-panel .zxh-danger{background:#374151;color:#fca5a5}',
       '#zf-xspj-helper-panel .zxh-danger:hover{background:#4b5563}',
+      '#zf-xspj-helper-panel textarea.zxh-diag{width:100%;min-height:90px;border:1px solid #374151;border-radius:6px;background:#0b1220;color:#a7f3d0;padding:6px 8px;font-size:11px;margin-top:6px;outline:none;font-family:Consolas,monospace}',
       '#zf-xspj-helper-panel.zxh-collapsed .zxh-body{display:none}'
     ].join('\n');
     document.head.appendChild(style);
@@ -498,7 +542,7 @@
     panelEl = document.createElement('div');
     panelEl.id = 'zf-xspj-helper-panel';
     panelEl.innerHTML =
-      '<div class="zxh-head"><span class="zxh-title">评教助手</span>' +
+      '<div class="zxh-head"><span class="zxh-title">评教助手 v' + VER + '</span>' +
       '<button type="button" class="zxh-min" data-act="min" title="折叠/展开">—</button></div>' +
       '<div class="zxh-body">' +
       '<div class="zxh-status" data-role="status">就绪，点击下方按钮开始</div>' +
@@ -506,6 +550,8 @@
       '<button type="button" class="zxh-btn zxh-primary" data-act="one">一键好评当前老师（保存）</button>' +
       '<button type="button" class="zxh-btn zxh-primary" data-act="all">自动评完所有老师并提交</button>' +
       '<button type="button" class="zxh-btn zxh-danger" data-act="stop">停止</button>' +
+      '<button type="button" class="zxh-btn zxh-danger" data-act="diag">诊断</button>' +
+      '<textarea class="zxh-diag" data-role="diag" rows="6" readonly style="display:none"></textarea>' +
       '</div>';
     document.body.appendChild(panelEl);
 
@@ -538,6 +584,10 @@
       } else if (act === 'stop') {
         stopFlag = true;
         setStatus('正在停止…');
+      } else if (act === 'diag') {
+        const box = $('[data-role="diag"]', panelEl);
+        box.style.display = 'block';
+        box.value = collectDiag();
       }
     });
   }
